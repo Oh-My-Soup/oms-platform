@@ -1,0 +1,894 @@
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{MetadataExt, symlink},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use flate2::{Compression, write::GzEncoder};
+
+use crate::{
+    CaseCollisionTracker, ConfinedRoot, EntryKind, ExtractLimits, FsSafeError,
+    extract::extract_tar_gz_confined_with_strategy,
+    extract_tar_gz_confined, normalize_case_fold_key,
+    openat2::{OpenStrategy, create_fifo_for_test},
+    tar_archive::TAR_BLOCK_SIZE,
+    validate_relative_path,
+};
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("oms-fs-safe-{prefix}-{pid}-{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Minimal POSIX USTAR / PAX tar.gz builder for crafting both legitimate and
+/// adversarial test archives (including raw traversal, symlinks, hardlinks,
+/// devices, FIFOs, case collisions, and decompression bombs).
+#[derive(Default)]
+struct TarGzBuilder {
+    tar_bytes: Vec<u8>,
+}
+
+impl TarGzBuilder {
+    fn push_raw_entry(
+        &mut self,
+        name: &str,
+        typeflag: u8,
+        mode: u32,
+        linkname: &str,
+        payload: &[u8],
+    ) {
+        let mut header = [0u8; TAR_BLOCK_SIZE];
+        let name_bytes = name.as_bytes();
+        assert!(
+            name_bytes.len() <= 100,
+            "use push_pax_file for paths > 100 bytes"
+        );
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        write_octal(&mut header[100..108], u64::from(mode));
+        write_octal(&mut header[108..116], 0);
+        write_octal(&mut header[116..124], 0);
+        write_octal(&mut header[124..136], payload.len() as u64);
+        write_octal(&mut header[136..148], 0);
+        header[156] = typeflag;
+        let link_bytes = linkname.as_bytes();
+        assert!(link_bytes.len() <= 100);
+        header[157..157 + link_bytes.len()].copy_from_slice(link_bytes);
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        finalize_checksum(&mut header);
+
+        self.tar_bytes.extend_from_slice(&header);
+        self.tar_bytes.extend_from_slice(payload);
+        let rem = payload.len() % TAR_BLOCK_SIZE;
+        if rem != 0 {
+            self.tar_bytes
+                .resize(self.tar_bytes.len() + (TAR_BLOCK_SIZE - rem), 0);
+        }
+    }
+
+    fn push_file(&mut self, name: &str, mode: u32, payload: &[u8]) {
+        self.push_raw_entry(name, b'0', mode, "", payload);
+    }
+
+    fn push_dir(&mut self, name: &str, mode: u32) {
+        self.push_raw_entry(name, b'5', mode, "", &[]);
+    }
+
+    fn push_symlink(&mut self, name: &str, target: &str) {
+        self.push_raw_entry(name, b'2', 0o777, target, &[]);
+    }
+
+    fn push_hardlink(&mut self, name: &str, target: &str) {
+        self.push_raw_entry(name, b'1', 0o644, target, &[]);
+    }
+
+    fn push_pax_records(&mut self, records: &[(&str, &str)]) {
+        let mut pax_body = Vec::new();
+        for (k, v) in records {
+            let tail = format!(" {k}={v}\n");
+            let mut len = tail.len() + 1;
+            loop {
+                let candidate = format!("{len}{tail}");
+                if candidate.len() == len {
+                    pax_body.extend_from_slice(candidate.as_bytes());
+                    break;
+                }
+                len = candidate.len();
+            }
+        }
+        self.push_raw_entry("PaxHeader/item", b'x', 0o644, "", &pax_body);
+    }
+
+    fn push_pax_file(&mut self, long_path: &str, mode: u32, payload: &[u8]) {
+        self.push_pax_records(&[("path", long_path)]);
+        self.push_raw_entry("truncated_placeholder", b'0', mode, "", payload);
+    }
+
+    fn finish_gz(mut self) -> Vec<u8> {
+        // Two 512-byte zero blocks terminate a POSIX tar archive.
+        self.tar_bytes
+            .resize(self.tar_bytes.len() + TAR_BLOCK_SIZE * 2, 0);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&self.tar_bytes).expect("gzip write");
+        encoder.finish().expect("gzip finish")
+    }
+
+    fn finish_gz_with_extra_zero_blocks(mut self, extra_blocks: usize) -> Vec<u8> {
+        self.tar_bytes
+            .resize(self.tar_bytes.len() + TAR_BLOCK_SIZE * (2 + extra_blocks), 0);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&self.tar_bytes).expect("gzip write");
+        encoder.finish().expect("gzip finish")
+    }
+}
+
+fn write_octal(field: &mut [u8], value: u64) {
+    let width = field.len() - 1;
+    let formatted = format!("{value:0width$o}");
+    let bytes = formatted.as_bytes();
+    assert!(bytes.len() <= width);
+    field[..bytes.len()].copy_from_slice(bytes);
+    field[width] = 0;
+}
+
+fn finalize_checksum(header: &mut [u8; TAR_BLOCK_SIZE]) {
+    header[148..156].fill(b' ');
+    let sum: u64 = header.iter().map(|&b| u64::from(b)).sum();
+    let formatted = format!("{sum:06o}\0 ");
+    header[148..156].copy_from_slice(formatted.as_bytes());
+}
+
+fn assert_dir_is_empty(dir: &Path) {
+    let entries: Vec<_> = fs::read_dir(dir)
+        .expect("read dest dir")
+        .collect::<Result<_, _>>()
+        .expect("read dir entries");
+    assert!(
+        entries.is_empty(),
+        "expected zero leftover artifacts in {}, found: {:?}",
+        dir.display(),
+        entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+    );
+}
+
+// ── 1. Lexical Path & Case-Collision Unit Tests ──────────────────────────────
+
+#[test]
+fn validate_relative_path_accepts_clean_paths() {
+    assert_eq!(validate_relative_path("README.md").unwrap(), vec!["README.md"]);
+    assert_eq!(
+        validate_relative_path("src/bin/oms-tool-files").unwrap(),
+        vec!["src", "bin", "oms-tool-files"]
+    );
+    assert_eq!(
+        validate_relative_path("dir/.hidden").unwrap(),
+        vec!["dir", ".hidden"]
+    );
+}
+
+#[test]
+fn validate_relative_path_rejects_traversal_absolute_and_hazards() {
+    assert!(matches!(
+        validate_relative_path(""),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("/etc/passwd"),
+        Err(FsSafeError::AbsolutePathNotAllowed { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("C:foo/bar"),
+        Err(FsSafeError::AbsolutePathNotAllowed { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("C:/Windows/System32"),
+        Err(FsSafeError::AbsolutePathNotAllowed { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("../outside"),
+        Err(FsSafeError::PathTraversal { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("a/../../outside"),
+        Err(FsSafeError::PathTraversal { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path(".."),
+        Err(FsSafeError::PathTraversal { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("."),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("./foo"),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("a/./b"),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("a//b"),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("dir/"),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("a\\b"),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("foo\0bar"),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("foo\nbar"),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("dir/CON.txt"),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("dir/NUL"),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("trailing."),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        validate_relative_path("trailing "),
+        Err(FsSafeError::InvalidPath { .. })
+    ));
+}
+
+#[test]
+fn case_collision_tracker_detects_leaf_parent_and_kind_conflicts() {
+    let mut tracker = CaseCollisionTracker::new();
+    let c1 = tracker.insert_path("Docs/Readme.md").unwrap();
+    assert_eq!(normalize_case_fold_key(&c1), "docs/readme.md");
+
+    // Exact duplicate
+    assert!(matches!(
+        tracker.insert_path("Docs/Readme.md"),
+        Err(FsSafeError::DuplicateArchivePath { .. })
+    ));
+    // Case-folded leaf collision
+    assert!(matches!(
+        tracker.insert_path("Docs/readme.md"),
+        Err(FsSafeError::CaseCollision { .. })
+    ));
+    // Case-folded parent directory collision
+    assert!(matches!(
+        tracker.insert_path("docs/other.md"),
+        Err(FsSafeError::CaseCollision { .. })
+    ));
+    // File vs directory conflict
+    assert!(matches!(
+        tracker.insert_path("Docs/Readme.md/child"),
+        Err(FsSafeError::PathConflict { .. })
+    ));
+}
+
+// ── 2. ConfinedRoot Linux Security Tests (openat2 + openat fallback) ─────────
+
+fn run_confined_root_security_suite(use_fallback: bool) {
+    let tmp = TempTestDir::new(if use_fallback { "fallback" } else { "openat2" });
+    let root_path = tmp.path().join("workspace");
+    let outside_path = tmp.path().join("outside.txt");
+    fs::create_dir_all(root_path.join("sub")).unwrap();
+    fs::write(&outside_path, b"TOP_SECRET_OUTSIDE").unwrap();
+    fs::write(root_path.join("hello.txt"), b"hello confined world").unwrap();
+    fs::write(root_path.join("sub/nested.txt"), b"nested data").unwrap();
+
+    // Symlinks inside root attempting escape to /etc/hostname and outside_path
+    symlink("/etc/hostname", root_path.join("hostname_link")).unwrap();
+    symlink("/etc", root_path.join("etc_dir_link")).unwrap();
+    symlink(&outside_path, root_path.join("sub/escape_link")).unwrap();
+    // Symlink to the root directory itself
+    let root_symlink = tmp.path().join("workspace_link");
+    symlink(&root_path, &root_symlink).unwrap();
+
+    // FIFO inside root (must be rejected without blocking!)
+    create_fifo_for_test(&root_path.join("trap.fifo")).unwrap();
+
+    // Oversized file (1 MiB)
+    let big_bytes = vec![b'A'; 1024 * 1024];
+    fs::write(root_path.join("big.bin"), &big_bytes).unwrap();
+
+    // Opening a symlink AS the confined root must fail with SymlinkBlocked.
+    let open_sym_res = if use_fallback {
+        ConfinedRoot::open_with_fallback(&root_symlink)
+    } else {
+        ConfinedRoot::open(&root_symlink)
+    };
+    assert!(
+        matches!(open_sym_res, Err(FsSafeError::SymlinkBlocked { .. })),
+        "expected SymlinkBlocked opening symlink root, got: {open_sym_res:?}"
+    );
+
+    let root = if use_fallback {
+        ConfinedRoot::open_with_fallback(&root_path).unwrap()
+    } else {
+        ConfinedRoot::open(&root_path).unwrap()
+    };
+
+    // 1. Symlink inside root pointing to /etc/hostname -> REJECTED!
+    let err = root.read_file_bounded("hostname_link", 4096).unwrap_err();
+    assert!(
+        matches!(err, FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }),
+        "expected SymlinkBlocked/PathEscape for /etc/hostname symlink, got: {err:?}"
+    );
+
+    // 2. Intermediate directory symlink pointing to /etc -> REJECTED!
+    let err = root
+        .read_file_bounded("etc_dir_link/hostname", 4096)
+        .unwrap_err();
+    assert!(
+        matches!(err, FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }),
+        "expected SymlinkBlocked/PathEscape for intermediate dir symlink, got: {err:?}"
+    );
+
+    // 3. Nested symlink pointing to sibling file outside root -> REJECTED!
+    let err = root
+        .read_file_bounded("sub/escape_link", 4096)
+        .unwrap_err();
+    assert!(
+        matches!(err, FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }),
+        "expected SymlinkBlocked/PathEscape for nested symlink, got: {err:?}"
+    );
+
+    // 4. ../outside traversal -> REJECTED!
+    let err = root.read_file_bounded("../outside.txt", 4096).unwrap_err();
+    assert!(matches!(err, FsSafeError::PathTraversal { .. }));
+
+    // 5. Absolute path /etc/passwd -> REJECTED!
+    let err = root.read_file_bounded("/etc/passwd", 4096).unwrap_err();
+    assert!(matches!(err, FsSafeError::AbsolutePathNotAllowed { .. }));
+
+    // 6. Directory passed to read_file_bounded -> REJECTED!
+    let err = root.read_file_bounded("sub", 4096).unwrap_err();
+    assert!(matches!(err, FsSafeError::NotARegularFile { .. }));
+
+    // 7. FIFO inside root -> REJECTED immediately without blocking!
+    let err = root.read_file_bounded("trap.fifo", 4096).unwrap_err();
+    assert!(
+        matches!(err, FsSafeError::NotARegularFile { ref kind, .. } if kind == "fifo"),
+        "expected NotARegularFile(fifo), got: {err:?}"
+    );
+
+    // 8. Oversized file -> bounded read without OOM!
+    let bounded = root.read_file_bounded("big.bin", 256).unwrap();
+    assert_eq!(bounded.bytes.len(), 256);
+    assert_eq!(bounded.total_size_bytes, 1024 * 1024);
+    assert!(bounded.truncated);
+    assert!(bounded.bytes.iter().all(|&b| b == b'A'));
+
+    // 9. Exact-size read -> truncated == false
+    let exact = root.read_file_bounded("hello.txt", 20).unwrap();
+    assert_eq!(exact.bytes, b"hello confined world");
+    assert_eq!(exact.total_size_bytes, 20);
+    assert!(!exact.truncated);
+
+    // 10. Listing root & subdir (bounded, symlink reported without dereference)
+    let root_entries = root.list_dir_bounded("", 100).unwrap();
+    let names: Vec<_> = root_entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(names.contains(&"hello.txt"));
+    assert!(names.contains(&"sub"));
+    let sym_info = root_entries
+        .iter()
+        .find(|e| e.name == "hostname_link")
+        .expect("hostname_link present");
+    assert_eq!(sym_info.kind, EntryKind::Symlink);
+    assert_eq!(sym_info.size_bytes, None);
+
+    // Listing through a symlinked directory -> REJECTED!
+    let err = root.list_dir_bounded("etc_dir_link", 100).unwrap_err();
+    assert!(matches!(
+        err,
+        FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }
+    ));
+
+    // Bounded listing truncates cleanly
+    let page = root.list_dir_page_bounded("", 2).unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert!(page.truncated);
+
+    // Subdirectory listing
+    let sub_entries = root.list_dir_bounded("sub", 10).unwrap();
+    assert_eq!(sub_entries.len(), 2);
+    assert_eq!(sub_entries[0].name, "escape_link");
+    assert_eq!(sub_entries[0].kind, EntryKind::Symlink);
+    assert_eq!(sub_entries[1].name, "nested.txt");
+    assert_eq!(sub_entries[1].kind, EntryKind::File);
+    assert_eq!(sub_entries[1].size_bytes, Some(11));
+
+    // 11. Rename immunity: moving workspace dir while ConfinedRoot holds OwnedFd
+    let moved_path = tmp.path().join("workspace_moved");
+    fs::rename(&root_path, &moved_path).unwrap();
+    let after_move = root.read_file_bounded("sub/nested.txt", 64).unwrap();
+    assert_eq!(after_move.bytes, b"nested data");
+    assert!(!after_move.truncated);
+}
+
+#[test]
+fn confined_root_security_with_linux_openat2() {
+    run_confined_root_security_suite(false);
+}
+
+#[test]
+fn confined_root_security_with_openat_nofollow_fallback() {
+    run_confined_root_security_suite(true);
+}
+
+// ── 3. Malicious & Legitimate tar.gz Extraction Security Tests ───────────────
+
+#[test]
+fn extract_rejects_parent_traversal_before_leaving_artifacts() {
+    let tmp = TempTestDir::new("tar-traversal");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    let mut builder = TarGzBuilder::default();
+    // Put a valid file FIRST to prove zero artifacts are left when entry 2 fails!
+    builder.push_file("harmless.txt", 0o644, b"should never be written");
+    builder.push_file("../escape.txt", 0o644, b"pwned");
+    let archive = builder.finish_gz();
+
+    let err = extract_tar_gz_confined(&archive, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(matches!(err, FsSafeError::PathTraversal { .. }));
+    assert_dir_is_empty(&dest);
+    assert!(!tmp.path().join("escape.txt").exists());
+}
+
+#[test]
+fn extract_rejects_absolute_path_before_leaving_artifacts() {
+    let tmp = TempTestDir::new("tar-abs");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    let mut builder = TarGzBuilder::default();
+    builder.push_file("first.txt", 0o644, b"ok");
+    builder.push_file("/etc/passwd", 0o644, b"evil");
+    let archive = builder.finish_gz();
+
+    let err = extract_tar_gz_confined(&archive, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(matches!(err, FsSafeError::AbsolutePathNotAllowed { .. }));
+    assert_dir_is_empty(&dest);
+}
+
+#[test]
+fn extract_rejects_symlink_entry_before_leaving_artifacts() {
+    let tmp = TempTestDir::new("tar-symlink");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    let mut builder = TarGzBuilder::default();
+    builder.push_file("first.txt", 0o644, b"ok");
+    builder.push_symlink("evil_link", "/etc/hostname");
+    let archive = builder.finish_gz();
+
+    let err = extract_tar_gz_confined(&archive, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        FsSafeError::UnsupportedEntryType { ref kind, .. } if kind == "symlink"
+    ));
+    assert_dir_is_empty(&dest);
+}
+
+#[test]
+fn extract_rejects_hardlink_and_special_entries_before_leaving_artifacts() {
+    for (label, typeflag, expected_kind) in [
+        ("hardlink", b'1', "hardlink"),
+        ("char_device", b'3', "char_device"),
+        ("block_device", b'4', "block_device"),
+        ("fifo", b'6', "fifo"),
+    ] {
+        let tmp = TempTestDir::new(label);
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+
+        let mut builder = TarGzBuilder::default();
+        builder.push_file("good.txt", 0o644, b"ok");
+        if typeflag == b'1' {
+            builder.push_hardlink("hl.txt", "good.txt");
+        } else {
+            builder.push_raw_entry("dev_node", typeflag, 0o600, "", &[]);
+        }
+        let archive = builder.finish_gz();
+
+        let err = extract_tar_gz_confined(&archive, &dest, ExtractLimits::default()).unwrap_err();
+        assert!(
+            matches!(err, FsSafeError::UnsupportedEntryType { ref kind, .. } if kind == expected_kind),
+            "case {label}: expected UnsupportedEntryType({expected_kind}), got: {err:?}"
+        );
+        assert_dir_is_empty(&dest);
+    }
+}
+
+#[test]
+fn extract_rejects_case_collision_before_leaving_artifacts() {
+    let tmp = TempTestDir::new("tar-case");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    let mut builder = TarGzBuilder::default();
+    builder.push_file("Foo", 0o644, b"upper");
+    builder.push_file("foo", 0o644, b"lower");
+    let archive = builder.finish_gz();
+
+    let err = extract_tar_gz_confined(&archive, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(matches!(err, FsSafeError::CaseCollision { .. }));
+    assert_dir_is_empty(&dest);
+
+    // Also test parent-directory case collision (`Bin/a` vs `bin/b`)
+    let mut builder2 = TarGzBuilder::default();
+    builder2.push_file("Bin/a", 0o644, b"1");
+    builder2.push_file("bin/b", 0o644, b"2");
+    let archive2 = builder2.finish_gz();
+
+    let err2 = extract_tar_gz_confined(&archive2, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(matches!(err2, FsSafeError::CaseCollision { .. }));
+    assert_dir_is_empty(&dest);
+}
+
+#[test]
+fn extract_rejects_reserved_metadata_paths_before_leaving_artifacts() {
+    let tmp = TempTestDir::new("tar-reserved");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    let mut builder = TarGzBuilder::default();
+    builder.push_file("ok.txt", 0o644, b"ok");
+    builder.push_file(".oms-meta.json", 0o644, b"{}");
+    let archive = builder.finish_gz();
+
+    let err = extract_tar_gz_confined(&archive, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(matches!(err, FsSafeError::ReservedMetadataPath { .. }));
+    assert_dir_is_empty(&dest);
+
+    let mut builder_git = TarGzBuilder::default();
+    builder_git.push_file("sub/.git/config", 0o644, b"[core]");
+    let archive_git = builder_git.finish_gz();
+
+    let err_git =
+        extract_tar_gz_confined(&archive_git, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(matches!(err_git, FsSafeError::ReservedMetadataPath { .. }));
+    assert_dir_is_empty(&dest);
+}
+
+#[test]
+fn extract_rejects_decompression_bomb_and_trailing_zero_bomb_before_leaving_artifacts() {
+    let tmp = TempTestDir::new("tar-bomb");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    // 1. Oversized payload bomb: 2 MiB of zeros compresses to ~2 KiB!
+    let mut builder = TarGzBuilder::default();
+    builder.push_file("decoy.txt", 0o644, b"small");
+    let bomb_payload = vec![0u8; 2 * 1024 * 1024];
+    builder.push_file("bomb.bin", 0o644, &bomb_payload);
+    let bomb_gz = builder.finish_gz();
+    assert!(
+        bomb_gz.len() < 16 * 1024,
+        "sanity check: bomb should compress tightly"
+    );
+
+    let tight_limits = ExtractLimits {
+        max_entries: 16,
+        max_file_bytes: 1024 * 1024 * 10,
+        max_total_bytes: 4096,
+        ..ExtractLimits::default()
+    };
+    let err = extract_tar_gz_confined(&bomb_gz, &dest, tight_limits.clone()).unwrap_err();
+    assert!(
+        matches!(err, FsSafeError::ArchiveLimitExceeded { limit: "max_total_bytes", .. }),
+        "expected max_total_bytes exceeded, got: {err:?}"
+    );
+    assert_dir_is_empty(&dest);
+
+    // 2. Trailing zero-block gzip bomb: small valid file + 1 MiB of trailing zeros!
+    let mut zero_bomb = TarGzBuilder::default();
+    zero_bomb.push_file("tiny.txt", 0o644, b"hi");
+    let zero_bomb_gz = zero_bomb.finish_gz_with_extra_zero_blocks(2048); // +1 MiB zeros
+    let err2 = extract_tar_gz_confined(&zero_bomb_gz, &dest, tight_limits).unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            FsSafeError::ArchiveLimitExceeded {
+                limit: "max_decompressed_stream_bytes",
+                ..
+            }
+        ),
+        "expected max_decompressed_stream_bytes exceeded, got: {err2:?}"
+    );
+    assert_dir_is_empty(&dest);
+}
+
+#[test]
+fn extract_rejects_pax_linkpath_smuggling_and_rolls_back_on_preexisting_symlink() {
+    let tmp = TempTestDir::new("tar-pax-and-race");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    // PAX linkpath attached to a regular file entry must be rejected.
+    let mut builder = TarGzBuilder::default();
+    builder.push_pax_records(&[("path", "innocent.txt"), ("linkpath", "/etc/passwd")]);
+    builder.push_raw_entry("placeholder", b'0', 0o644, "", b"abc");
+    let archive = builder.finish_gz();
+    let err = extract_tar_gz_confined(&archive, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(matches!(err, FsSafeError::UnsupportedEntryType { .. }));
+    assert_dir_is_empty(&dest);
+
+    // Pre-planted symlink inside dest_root must block extraction AND roll back
+    // earlier extracted files!
+    let outside_dir = tmp.path().join("outside_dir");
+    fs::create_dir(&outside_dir).unwrap();
+    symlink(&outside_dir, dest.join("planted")).unwrap();
+
+    let mut builder2 = TarGzBuilder::default();
+    builder2.push_file("a_first.txt", 0o644, b"rolled back");
+    builder2.push_file("planted/escape.txt", 0o644, b"should not land outside");
+    let archive2 = builder2.finish_gz();
+
+    let err2 = extract_tar_gz_confined(&archive2, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(
+        matches!(err2, FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }),
+        "expected SymlinkBlocked/PathEscape on planted symlink dir, got: {err2:?}"
+    );
+    assert!(!dest.join("a_first.txt").exists(), "a_first.txt must be rolled back");
+    assert!(!outside_dir.join("escape.txt").exists(), "must never write outside root");
+}
+
+#[test]
+fn extract_legitimate_archive_succeeds_with_restricted_permissions() {
+    for strategy in [OpenStrategy::Auto, OpenStrategy::ForceOpenatFallback] {
+        let tmp = TempTestDir::new("tar-good");
+        let dest = tmp.path().join("staging"); // intentionally does not exist yet
+
+        let long_path = format!("deep/{}/nested_file.txt", "segment_0123456789".repeat(6));
+        assert!(long_path.len() > 100);
+
+        let mut builder = TarGzBuilder::default();
+        builder.push_dir("bin/", 0o777); // overly permissive tar dir mode -> clamped to 0o700
+        builder.push_file("bin/oms-tool-files", 0o755, b"#!/bin/sh\necho ok\n");
+        builder.push_file("manifest.toml", 0o666, b"name = \"oms-tool-files\"\n");
+        builder.push_pax_file(&long_path, 0o644, b"pax long path content");
+        let archive = builder.finish_gz();
+
+        let report = extract_tar_gz_confined_with_strategy(
+            &archive,
+            &dest,
+            ExtractLimits::default(),
+            strategy,
+        )
+        .expect("legitimate archive must extract cleanly");
+
+        assert_eq!(report.entries_extracted, 4);
+        assert_eq!(report.files_extracted, 3);
+        assert_eq!(report.dirs_extracted, 1);
+        assert_eq!(
+            report.paths,
+            vec!["bin", "bin/oms-tool-files", "manifest.toml", &long_path]
+        );
+
+        // Verify restricted permissions (strictly zero group/other bits!)
+        let root_mode = fs::symlink_metadata(&dest).unwrap().mode() & 0o777;
+        assert_eq!(root_mode, 0o700);
+        let bin_dir_mode = fs::symlink_metadata(dest.join("bin")).unwrap().mode() & 0o777;
+        assert_eq!(bin_dir_mode, 0o700);
+        let exe_mode = fs::symlink_metadata(dest.join("bin/oms-tool-files"))
+            .unwrap()
+            .mode()
+            & 0o777;
+        assert_eq!(exe_mode, 0o700);
+        let manifest_mode = fs::symlink_metadata(dest.join("manifest.toml"))
+            .unwrap()
+            .mode()
+            & 0o777;
+        assert_eq!(manifest_mode, 0o600);
+
+        // Verify contents via ConfinedRoot
+        let root = ConfinedRoot::open(&dest).unwrap();
+        let read_back = root.read_file_bounded(&long_path, 1024).unwrap();
+        assert_eq!(read_back.bytes, b"pax long path content");
+        assert!(!read_back.truncated);
+    }
+}
+
+#[test]
+fn extract_clamps_executables_to_0600_when_executables_disallowed() {
+    let tmp = TempTestDir::new("tar-no-exec");
+    let dest = tmp.path().join("out");
+    fs::create_dir(&dest).unwrap();
+
+    let mut builder = TarGzBuilder::default();
+    builder.push_file("script.sh", 0o755, b"echo hi");
+    let archive = builder.finish_gz();
+
+    let limits = ExtractLimits {
+        allow_executable_files: false,
+        ..ExtractLimits::default()
+    };
+    let report = extract_tar_gz_confined(&archive, &dest, limits).unwrap();
+    assert_eq!(report.files_extracted, 1);
+
+    let mode = fs::symlink_metadata(dest.join("script.sh"))
+        .unwrap()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn extract_rejects_max_entries_and_corrupt_gzip_before_leaving_artifacts() {
+    let tmp = TempTestDir::new("tar-entries-and-corrupt");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    // 1. max_entries exceeded
+    let mut builder = TarGzBuilder::default();
+    builder.push_file("a.txt", 0o644, b"a");
+    builder.push_file("b.txt", 0o644, b"b");
+    builder.push_file("c.txt", 0o644, b"c");
+    let archive = builder.finish_gz();
+
+    let limits = ExtractLimits {
+        max_entries: 2,
+        ..ExtractLimits::default()
+    };
+    let err = extract_tar_gz_confined(&archive, &dest, limits).unwrap_err();
+    assert!(matches!(
+        err,
+        FsSafeError::ArchiveLimitExceeded {
+            limit: "max_entries",
+            max: 2,
+            observed: 3
+        }
+    ));
+    assert_dir_is_empty(&dest);
+
+    // 2. Truncated / corrupt gzip CRC32 trailer
+    let mut corrupted = archive;
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xff;
+    let err2 = extract_tar_gz_confined(&corrupted, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(matches!(err2, FsSafeError::InvalidArchive { .. }));
+    assert_dir_is_empty(&dest);
+}
+
+#[test]
+fn stat_entry_inspects_without_following_symlinks() {
+    let tmp = TempTestDir::new("stat-entry");
+    fs::create_dir(tmp.path().join("dir")).unwrap();
+    fs::write(tmp.path().join("dir/data.txt"), b"12345").unwrap();
+    symlink("/etc/hostname", tmp.path().join("dir/link")).unwrap();
+
+    let root = ConfinedRoot::open(tmp.path()).unwrap();
+
+    let f = root.stat_entry("dir/data.txt").unwrap();
+    assert_eq!(f.name, "data.txt");
+    assert_eq!(f.kind, EntryKind::File);
+    assert_eq!(f.size_bytes, Some(5));
+
+    let d = root.stat_entry("dir").unwrap();
+    assert_eq!(d.name, "dir");
+    assert_eq!(d.kind, EntryKind::Directory);
+    assert_eq!(d.size_bytes, None);
+
+    let l = root.stat_entry("dir/link").unwrap();
+    assert_eq!(l.name, "link");
+    assert_eq!(l.kind, EntryKind::Symlink);
+    assert_eq!(l.size_bytes, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_kernel_openat2_is_active_and_enforces_exdev_and_eloop() {
+    use crate::openat2::raw_linux_openat2_probe;
+
+    let tmp = TempTestDir::new("linux-openat2-probe");
+    let ws = tmp.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    fs::write(ws.join("ok.txt"), b"ok").unwrap();
+    fs::write(tmp.path().join("outside.txt"), b"nope").unwrap();
+    symlink("/etc/hostname", ws.join("sym")).unwrap();
+
+    let root = ConfinedRoot::open(&ws).unwrap();
+    // Valid file succeeds directly through SYS_openat2 (proves not ENOSYS).
+    assert!(raw_linux_openat2_probe(root.root_fd(), "ok.txt").is_ok());
+    // Parent escape blocked directly by RESOLVE_BENEATH with EXDEV.
+    assert_eq!(
+        raw_linux_openat2_probe(root.root_fd(), "../outside.txt").unwrap_err(),
+        libc::EXDEV
+    );
+    // Symlink blocked directly by RESOLVE_NO_SYMLINKS with ELOOP.
+    assert_eq!(
+        raw_linux_openat2_probe(root.root_fd(), "sym").unwrap_err(),
+        libc::ELOOP
+    );
+}
+
+#[test]
+fn extract_real_gnu_tar_posix_and_gnu_longname_archives() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    if Command::new("tar").arg("--version").output().is_err() {
+        return;
+    }
+
+    let tmp = TempTestDir::new("real-gnu-tar");
+    let src = tmp.path().join("src");
+    let long_sub = "long_segment_1234567890".repeat(5);
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::create_dir_all(src.join(&long_sub)).unwrap();
+    fs::write(src.join("bin/tool"), b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(src.join("bin/tool"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(src.join(&long_sub).join("payload.txt"), b"gnu-tar-interop").unwrap();
+
+    for format in ["posix", "gnu"] {
+        let tar_path = tmp.path().join(format!("archive-{format}.tar.gz"));
+        let status = Command::new("tar")
+            .arg(format!("--format={format}"))
+            .arg("-czf")
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(&src)
+            .arg("bin")
+            .arg(&long_sub)
+            .status()
+            .expect("run system tar");
+        assert!(status.success(), "system tar --format={format} failed");
+
+        let bytes = fs::read(&tar_path).unwrap();
+        let dest = tmp.path().join(format!("dest-{format}"));
+        let report = extract_tar_gz_confined(&bytes, &dest, ExtractLimits::default())
+            .unwrap_or_else(|e| panic!("format={format} extraction failed: {e}"));
+        assert_eq!(report.files_extracted, 2);
+
+        let root = ConfinedRoot::open(&dest).unwrap();
+        let read = root
+            .read_file_bounded(&format!("{long_sub}/payload.txt"), 1024)
+            .unwrap();
+        assert_eq!(read.bytes, b"gnu-tar-interop");
+
+        let tool_mode = fs::symlink_metadata(dest.join("bin/tool"))
+            .unwrap()
+            .mode()
+            & 0o777;
+        assert_eq!(tool_mode, 0o700);
+        let payload_mode = fs::symlink_metadata(dest.join(&long_sub).join("payload.txt"))
+            .unwrap()
+            .mode()
+            & 0o777;
+        assert_eq!(payload_mode, 0o600);
+    }
+}

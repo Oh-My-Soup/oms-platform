@@ -1,0 +1,25 @@
+[package]
+name = "oms-platform-bridge"
+description = "Verified pure-Rust platform integration facade and Phase 2 reuse manifest for OMS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Phase 2 wiring hooks (activated once the 6 pure vendor patches from
+# oh-my-soup/Cargo.toml are mirrored into oms-platform/crates/vendor/ and
+# audited crates are onboarded with instance-scoped state):
+# phase2-diff = []
+# phase2-edit = []
+# phase2-xfs = []
+# phase2-ast = []
+# phase2-shell = []
+
+[dependencies]
+oms-platform-fs-safe.workspace = true
