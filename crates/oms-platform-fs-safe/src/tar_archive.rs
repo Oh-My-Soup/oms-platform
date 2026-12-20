@@ -350,7 +350,7 @@ fn verify_checksum(block: &[u8; TAR_BLOCK_SIZE]) -> Result<(), FsSafeError> {
     }
 }
 
-fn parse_tar_number(field: &[u8]) -> Result<u64, FsSafeError> {
+pub(crate) fn parse_tar_number(field: &[u8]) -> Result<u64, FsSafeError> {
     if field.is_empty() {
         return Err(FsSafeError::InvalidArchive {
             reason: "empty numeric tar header field".to_owned(),
@@ -366,7 +366,7 @@ fn parse_tar_number(field: &[u8]) -> Result<u64, FsSafeError> {
         let mut acc: u64 = u64::from(field[0] & 0x7f);
         for &b in &field[1..] {
             acc = acc
-                .checked_shl(8)
+                .checked_mul(256)
                 .ok_or_else(|| FsSafeError::InvalidArchive {
                     reason: "base-256 tar header integer overflow".to_owned(),
                 })?

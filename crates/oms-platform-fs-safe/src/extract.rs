@@ -66,6 +66,23 @@ impl ExtractLimits {
     }
 }
 
+/// Alias for [`ExtractLimits`] used by zero-write archive inspection helpers.
+pub type ArchiveLimits = ExtractLimits;
+
+/// Validated metadata for a single `.tar.gz` archive entry returned by
+/// [`inspect_tar_gz_entries_bounded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarEntryMeta {
+    /// Raw entry path declared by the tar / PAX / GNU LongName header.
+    pub raw_path: String,
+    /// Strictly validated canonical relative path (`/`-separated, no trailing `/`).
+    pub normalized_rel_path: String,
+    /// Uncompressed payload size in bytes (`0` for directories).
+    pub size_bytes: u64,
+    /// `true` for directory entries (`typeflag == b'5'`), `false` for regular files.
+    pub is_dir: bool,
+}
+
 /// Summary of a completed confined archive extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractReport {
@@ -81,28 +98,28 @@ pub struct ExtractReport {
     pub paths: Vec<String>,
 }
 
-/// Streaming wrapper around `Take<GzDecoder<&[u8]>>` that enforces a hard cap on
+/// Streaming wrapper around `Take<GzDecoder<R>>` that enforces a hard cap on
 /// decompressed stream bytes and flags when a bomb attempts to exceed the cap.
-struct BoundedGzipStream<'a> {
-    inner: io::Take<GzDecoder<&'a [u8]>>,
+struct BoundedGzipStream<R: Read> {
+    inner: io::Take<GzDecoder<R>>,
     max_stream_bytes: u64,
     bytes_read: u64,
 }
 
-impl<'a> BoundedGzipStream<'a> {
-    fn new(tar_gz_bytes: &'a [u8], max_stream_bytes: u64) -> Self {
+impl<R: Read> BoundedGzipStream<R> {
+    fn new(reader: R, max_stream_bytes: u64) -> Self {
         // Allow reading up to `max_stream_bytes + 1` via `Take` so we can
         // distinguish an exact-size stream from an overflow bomb cleanly.
         let take_limit = max_stream_bytes.saturating_add(1);
         Self {
-            inner: GzDecoder::new(tar_gz_bytes).take(take_limit),
+            inner: GzDecoder::new(reader).take(take_limit),
             max_stream_bytes,
             bytes_read: 0,
         }
     }
 }
 
-impl Read for BoundedGzipStream<'_> {
+impl<R: Read> Read for BoundedGzipStream<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.bytes_read = self.bytes_read.saturating_add(n as u64);
@@ -121,11 +138,55 @@ impl Read for BoundedGzipStream<'_> {
 
 #[derive(Debug)]
 struct ValidatedEntry {
+    raw_path: String,
     components: Vec<String>,
     canonical_path: String,
     kind: TarEntryKind,
     size: u64,
     mode: u32,
+}
+
+/// Streams and validates a `.tar.gz` archive from `reader` WITHOUT extracting
+/// anything to disk.
+///
+/// Uses the same bounded gzip stream (`BoundedGzipStream`) and strict POSIX
+/// USTAR / PAX / GNU LongName parser (`StrictTarReader`, including its 64 KiB
+/// PAX cap) as [`extract_tar_gz_confined`], enforcing decompression ceilings,
+/// entry type allowlisting, lexical path containment, reserved metadata name
+/// blocking, case-collision detection, and entry/file/total size limits before
+/// returning each entry's [`TarEntryMeta`].
+pub fn inspect_tar_gz_entries_bounded<R: Read>(
+    mut reader: R,
+    limits: &ArchiveLimits,
+) -> Result<Vec<TarEntryMeta>, FsSafeError> {
+    let mut first = [0u8; 1];
+    let n = loop {
+        match reader.read(&mut first) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(FsSafeError::InvalidArchive {
+                    reason: format!("gzip/tar stream error: {e}"),
+                });
+            }
+        }
+    };
+    if n == 0 {
+        return Err(FsSafeError::InvalidArchive {
+            reason: "empty tar.gz input".to_owned(),
+        });
+    }
+
+    let validated = validate_archive_pass(first.as_slice().chain(reader), limits)?;
+    Ok(validated
+        .into_iter()
+        .map(|entry| TarEntryMeta {
+            raw_path: entry.raw_path,
+            normalized_rel_path: entry.canonical_path,
+            size_bytes: entry.size,
+            is_dir: entry.kind == TarEntryKind::Directory,
+        })
+        .collect())
 }
 
 /// Extracts a `.tar.gz` archive strictly beneath `dest_root` with two-phase
@@ -218,12 +279,12 @@ fn open_root_with_strategy(
     }
 }
 
-fn validate_archive_pass(
-    tar_gz_bytes: &[u8],
+fn validate_archive_pass<R: Read>(
+    reader: R,
     limits: &ExtractLimits,
 ) -> Result<Vec<ValidatedEntry>, FsSafeError> {
     let max_stream_bytes = limits.max_decompressed_stream_bytes();
-    let stream = BoundedGzipStream::new(tar_gz_bytes, max_stream_bytes);
+    let stream = BoundedGzipStream::new(reader, max_stream_bytes);
     let mut reader = StrictTarReader::new(stream, limits.max_path_bytes);
 
     let mut tracker = CaseCollisionTracker::new();
@@ -358,6 +419,7 @@ fn validate_entry_header(
 
     let canonical_path = components.join("/");
     Ok(ValidatedEntry {
+        raw_path: header.raw_path,
         components,
         canonical_path,
         kind: header.kind,

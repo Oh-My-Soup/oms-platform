@@ -9,11 +9,12 @@ use std::{
 use flate2::{Compression, write::GzEncoder};
 
 use crate::{
-    CaseCollisionTracker, ConfinedRoot, EntryKind, ExtractLimits, FsSafeError,
+    ArchiveLimits, CaseCollisionTracker, ConfinedRoot, EntryKind, ExtractLimits, FsSafeError,
+    TarEntryMeta,
     extract::extract_tar_gz_confined_with_strategy,
-    extract_tar_gz_confined, normalize_case_fold_key,
+    extract_tar_gz_confined, inspect_tar_gz_entries_bounded, normalize_case_fold_key,
     openat2::{OpenStrategy, create_fifo_for_test},
-    tar_archive::TAR_BLOCK_SIZE,
+    tar_archive::{TAR_BLOCK_SIZE, parse_tar_number},
     validate_relative_path,
 };
 
@@ -891,4 +892,215 @@ fn extract_real_gnu_tar_posix_and_gnu_longname_archives() {
             & 0o777;
         assert_eq!(payload_mode, 0o600);
     }
+}
+
+// ── 4. M1 Base-256 Overflow & Zero-Write Bounded Tar Inspection Tests ────────
+
+#[test]
+fn parse_tar_number_rejects_12_byte_base256_overflow_fail_closed() {
+    // Exact u64::MAX in 12-byte GNU base-256 encoding MUST succeed.
+    let max_u64 = [
+        0x80, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+    assert_eq!(parse_tar_number(&max_u64).unwrap(), u64::MAX);
+
+    // 2^64 (u64::MAX + 1) MUST fail closed with InvalidArchive (not wrap/truncate to 0!).
+    let overflow_exact = [
+        0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let err = parse_tar_number(&overflow_exact).unwrap_err();
+    assert!(
+        matches!(err, FsSafeError::InvalidArchive { ref reason } if reason.contains("overflow")),
+        "expected base-256 overflow error, got: {err:?}"
+    );
+
+    // 2^64 + 5 (which checked_shl(8) silently truncated to 5!) MUST fail closed.
+    let overflow_smuggle = [
+        0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+    ];
+    assert!(matches!(
+        parse_tar_number(&overflow_smuggle),
+        Err(FsSafeError::InvalidArchive { ref reason }) if reason.contains("overflow")
+    ));
+
+    // High-bit set in leading byte (2^88) MUST fail closed.
+    let high_lead = [
+        0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(matches!(
+        parse_tar_number(&high_lead),
+        Err(FsSafeError::InvalidArchive { ref reason }) if reason.contains("overflow")
+    ));
+
+    // End-to-end: crafted .tar.gz archive carrying a 12-byte base-256 size = 2^64 + 5
+    // with a valid header checksum MUST fail closed in both inspect and extract.
+    let mut header = [0u8; TAR_BLOCK_SIZE];
+    header[..8].copy_from_slice(b"evil.bin");
+    write_octal(&mut header[100..108], 0o644);
+    write_octal(&mut header[108..116], 0);
+    write_octal(&mut header[116..124], 0);
+    header[124..136].copy_from_slice(&overflow_smuggle);
+    write_octal(&mut header[136..148], 0);
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    finalize_checksum(&mut header);
+
+    let mut raw_tar = Vec::with_capacity(TAR_BLOCK_SIZE * 4);
+    raw_tar.extend_from_slice(&header);
+    raw_tar.extend_from_slice(b"hello");
+    raw_tar.resize(TAR_BLOCK_SIZE * 4, 0);
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&raw_tar).unwrap();
+    let gz = encoder.finish().unwrap();
+
+    let inspect_err = inspect_tar_gz_entries_bounded(gz.as_slice(), &ArchiveLimits::default())
+        .unwrap_err();
+    assert!(
+        matches!(inspect_err, FsSafeError::InvalidArchive { ref reason } if reason.contains("overflow")),
+        "expected inspect_tar_gz_entries_bounded overflow error, got: {inspect_err:?}"
+    );
+
+    let tmp = TempTestDir::new("tar-base256-overflow");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let extract_err =
+        extract_tar_gz_confined(&gz, &dest, ExtractLimits::default()).unwrap_err();
+    assert!(
+        matches!(extract_err, FsSafeError::InvalidArchive { ref reason } if reason.contains("overflow")),
+        "expected extract_tar_gz_confined overflow error, got: {extract_err:?}"
+    );
+    assert_dir_is_empty(&dest);
+}
+
+#[test]
+fn inspect_tar_gz_entries_bounded_yields_validated_metadata_without_disk_writes() {
+    let long_path = format!("deep/{}/asset.txt", "segment_0123456789".repeat(6));
+    assert!(long_path.len() > 100);
+
+    let mut builder = TarGzBuilder::default();
+    builder.push_dir("bin/", 0o755);
+    builder.push_file("bin/tool", 0o755, b"#!/bin/sh\necho ok\n");
+    builder.push_pax_file(&long_path, 0o644, b"hello pax");
+    let archive = builder.finish_gz();
+
+    let cursor = std::io::Cursor::new(archive);
+    let entries = inspect_tar_gz_entries_bounded(cursor, &ArchiveLimits::default())
+        .expect("legitimate archive must inspect cleanly");
+
+    assert_eq!(
+        entries,
+        vec![
+            TarEntryMeta {
+                raw_path: "bin/".to_owned(),
+                normalized_rel_path: "bin".to_owned(),
+                size_bytes: 0,
+                is_dir: true,
+            },
+            TarEntryMeta {
+                raw_path: "bin/tool".to_owned(),
+                normalized_rel_path: "bin/tool".to_owned(),
+                size_bytes: 18,
+                is_dir: false,
+            },
+            TarEntryMeta {
+                raw_path: long_path.clone(),
+                normalized_rel_path: long_path,
+                size_bytes: 9,
+                is_dir: false,
+            },
+        ]
+    );
+
+    // Empty input must fail closed.
+    assert!(matches!(
+        inspect_tar_gz_entries_bounded(&[][..], &ArchiveLimits::default()),
+        Err(FsSafeError::InvalidArchive { .. })
+    ));
+}
+
+#[test]
+fn inspect_tar_gz_entries_bounded_rejects_bombs_and_huge_pax_headers_before_oom() {
+    let tight_limits = ArchiveLimits {
+        max_entries: 16,
+        max_file_bytes: 1024 * 1024 * 10,
+        max_total_bytes: 4096,
+        ..ArchiveLimits::default()
+    };
+
+    // 1. Oversized payload decompression bomb (2 MiB zeros compressing to ~2 KiB)
+    let mut bomb_builder = TarGzBuilder::default();
+    bomb_builder.push_file("bomb.bin", 0o644, &vec![0u8; 2 * 1024 * 1024]);
+    let bomb_gz = bomb_builder.finish_gz();
+    let bomb_err = inspect_tar_gz_entries_bounded(bomb_gz.as_slice(), &tight_limits).unwrap_err();
+    assert!(
+        matches!(bomb_err, FsSafeError::ArchiveLimitExceeded { limit: "max_total_bytes", .. }),
+        "expected max_total_bytes exceeded, got: {bomb_err:?}"
+    );
+
+    // 2. Trailing zero-block gzip bomb (+1 MiB trailing zero blocks)
+    let mut zero_builder = TarGzBuilder::default();
+    zero_builder.push_file("tiny.txt", 0o644, b"ok");
+    let zero_gz = zero_builder.finish_gz_with_extra_zero_blocks(2048);
+    let zero_err = inspect_tar_gz_entries_bounded(zero_gz.as_slice(), &tight_limits).unwrap_err();
+    assert!(
+        matches!(
+            zero_err,
+            FsSafeError::ArchiveLimitExceeded {
+                limit: "max_decompressed_stream_bytes",
+                ..
+            }
+        ),
+        "expected max_decompressed_stream_bytes exceeded, got: {zero_err:?}"
+    );
+
+    // 3. Huge PAX 'x' header declaring 100 MiB (rejected before any heap allocation / OOM!)
+    for (typeflag, expected_limit) in [(b'x', "pax_header_bytes"), (b'g', "pax_global_header_bytes")]
+    {
+        let mut header = [0u8; TAR_BLOCK_SIZE];
+        header[..10].copy_from_slice(b"PaxHeader0");
+        write_octal(&mut header[100..108], 0o644);
+        write_octal(&mut header[108..116], 0);
+        write_octal(&mut header[116..124], 0);
+        // Declare 100 MiB PAX header size without even supplying 100 MiB of payload.
+        write_octal(&mut header[124..136], 100 * 1024 * 1024);
+        write_octal(&mut header[136..148], 0);
+        header[156] = typeflag;
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        finalize_checksum(&mut header);
+
+        let mut raw_tar = Vec::with_capacity(TAR_BLOCK_SIZE * 3);
+        raw_tar.extend_from_slice(&header);
+        raw_tar.resize(TAR_BLOCK_SIZE * 3, 0);
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&raw_tar).unwrap();
+        let pax_bomb_gz = encoder.finish().unwrap();
+
+        let pax_err =
+            inspect_tar_gz_entries_bounded(pax_bomb_gz.as_slice(), &ArchiveLimits::default())
+                .unwrap_err();
+        assert!(
+            matches!(
+                pax_err,
+                FsSafeError::ArchiveLimitExceeded {
+                    limit,
+                    max: 65_536,
+                    observed: 104_857_600,
+                } if limit == expected_limit
+            ),
+            "expected {expected_limit} exceeded, got: {pax_err:?}"
+        );
+    }
+
+    // 4. Symlink / traversal rejected fail-closed by inspect helper
+    let mut evil = TarGzBuilder::default();
+    evil.push_symlink("escape", "/etc/passwd");
+    let evil_gz = evil.finish_gz();
+    assert!(matches!(
+        inspect_tar_gz_entries_bounded(evil_gz.as_slice(), &ArchiveLimits::default()),
+        Err(FsSafeError::UnsupportedEntryType { ref kind, .. }) if kind == "symlink"
+    ));
 }

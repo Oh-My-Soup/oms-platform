@@ -23,7 +23,10 @@ mod tar_archive;
 mod tests;
 
 pub use error::FsSafeError;
-pub use extract::{ExtractLimits, ExtractReport, extract_tar_gz_confined};
+pub use extract::{
+    ArchiveLimits, ExtractLimits, ExtractReport, TarEntryMeta, extract_tar_gz_confined,
+    inspect_tar_gz_entries_bounded,
+};
 pub use path::{
     CaseCollisionTracker, MAX_COMPONENT_BYTES, MAX_PATH_BYTES, MAX_PATH_DEPTH,
     RESERVED_METADATA_NAMES, is_reserved_metadata_component, normalize_case_fold_key,

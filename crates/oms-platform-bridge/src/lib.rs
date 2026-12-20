@@ -20,9 +20,10 @@
 
 pub use oms_platform_fs_safe as fs_safe;
 pub use oms_platform_fs_safe::{
-    BoundedDirListing, BoundedRead, CaseCollisionTracker, ConfinedRoot, DirEntryInfo, EntryKind,
-    ExtractLimits, ExtractReport, FsSafeError, extract_tar_gz_confined,
-    is_reserved_metadata_component, normalize_case_fold_key, validate_relative_path,
+    ArchiveLimits, BoundedDirListing, BoundedRead, CaseCollisionTracker, ConfinedRoot,
+    DirEntryInfo, EntryKind, ExtractLimits, ExtractReport, FsSafeError, TarEntryMeta,
+    extract_tar_gz_confined, inspect_tar_gz_entries_bounded, is_reserved_metadata_component,
+    normalize_case_fold_key, validate_relative_path,
 };
 
 /// RFC-0001 §6.2 remediation strategy required before wrapping an audited
