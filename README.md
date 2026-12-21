@@ -1,18 +1,28 @@
-# `oms-platform`
+# oms-platform
 
-Pure-Rust platform foundation and audited reuse workspace for OMS v2 (`oms-next`), implementing [RFC-0001 §6](/home/oms/oms-next/oms-engine/docs/RFC-0001.md).
+Shared file system crates for [OMS](https://github.com/Oh-My-Soup/oms-next). They let other OMS repos read files and unpack archives without leaving a chosen directory.
 
-## Workspace Crates
+## Crates
 
-- **`crates/oms-platform-fs-safe`**: Instance-scoped, race-resistant, directory-handle-confined (`OwnedFd`) read-only filesystem primitives and streaming `.tar.gz` archive extraction backed by Linux `openat2(2)` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`) with `O_NOFOLLOW` component-by-component `openat(2)` fallback. Used by `oms-runtime` (Host Capability Broker) and `oms-store` (safe archive extraction).
-- **`crates/oms-platform-bridge`**: Thin verified integration facade re-exporting pure-Rust utilities and encoding the Phase 2 crate/patch reuse manifest (ready to wire audited crates from `oh-my-soup/crates/{diff,edit,xfs,ast,shell}` once the 6 pure vendor patches are mirrored cleanly).
+| Crate | What it does | Used by |
+| --- | --- | --- |
+| `oms-platform-fs-safe` | Reads files and lists directories below one open root directory, and extracts `.tar.gz` archives into one | `oms-store` and `oms-security-runtime` in [oms-engine](https://github.com/Oh-My-Soup/oms-engine), and the tests in [oms-tool-files](https://github.com/Oh-My-Soup/oms-tool-files) |
+| `oms-platform-bridge` | Re-exports `oms-platform-fs-safe` and lists the audited [oh-my-soup](https://github.com/Oh-My-Soup/oh-my-soup) crates as Rust constants | No other OMS repo yet |
 
-## Documentation
+`oms-platform-fs-safe` rejects symlinks and paths that leave the root. It uses Linux `openat2`, and falls back to `openat` with `O_NOFOLLOW` on kernels without it. Archives are checked in full before any file is written.
 
-- [`AMBIENT_AUTHORITY_AUDIT.md`](./AMBIENT_AUTHORITY_AUDIT.md): Full line-referenced audit of all 13 N-API-free crates in `oh-my-soup/crates/` and the 6 pure vendored patches (excluding `oms-natives` and `vendor/napi`).
+## Audit
 
-## Verification
+[AMBIENT_AUTHORITY_AUDIT.md](AMBIENT_AUTHORITY_AUDIT.md) records where 13 crates and 6 vendored patches from oh-my-soup v19.7.1 use global state or reach the operating system directly, and what must change before OMS reuses them.
 
-```sh
-PATH="/home/oms/.cargo/bin:$PATH" cargo test --workspace
+## Development
+
+Requires Rust 1.100.1. No other repos are needed.
+
+```bash
+cargo test
 ```
+
+## License
+
+[MIT](LICENSE)

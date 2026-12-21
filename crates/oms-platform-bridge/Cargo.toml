@@ -1,6 +1,6 @@
 [package]
 name = "oms-platform-bridge"
-description = "Verified pure-Rust platform integration facade and Phase 2 reuse manifest for OMS"
+description = "Re-exports of oms-platform-fs-safe and a manifest of audited oh-my-soup crates"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

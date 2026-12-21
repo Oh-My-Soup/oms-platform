@@ -1,26 +1,63 @@
-# OMS Platform Reuse & Ambient-Authority Audit
+# Ambient authority audit
 
-**Status:** Phase 1A Audit — RFC-0001 (v5 — CONFIRMED), §6 (`R23`, `R24`)
-**Audited Source:** `/home/oms/oh-my-soup/crates/` (workspace `v19.7.1`, `Cargo.toml`)
-**Target Workspace:** `/home/oms/oms-next/oms-platform/`
+This document lists where the Rust crates of [oh-my-soup](https://github.com/Oh-My-Soup/oh-my-soup) use process-wide state or reach the operating system directly, and what must change before OMS reuses them. It is for anyone moving one of those crates into an OMS module.
 
----
+The audit covers oh-my-soup v19.7.1. All file paths and line numbers refer to that version unless they name an `oms-platform` file. None of the audited crates or patches are in `oms-platform` yet.
 
-## 1. Executive Summary
+[RFC-0001](https://github.com/Oh-My-Soup/oms-engine/blob/main/docs/RFC-0001.md) section 6 covers crate reuse, and section 6.2 requires this audit. Its code for repository boundaries, crate reuse and patches is `R23`, and its code for independent versioning is `R24`.
 
-Of the 14 non-vendor Rust crates in `/home/oms/oh-my-soup/crates/`, **13 are N-API-free pure Rust** (`oms-ast`, `oms-builtins`, `oms-diff`, `oms-edit`, `oms-iso`, `oms-predict`, `oms-shell`, `oms-vcs`, `oms-vfs`, `oms-voice`, `oms-vulkan`, `oms-web`, `oms-xfs`), while **1 (`oms-natives`)** is the `cdylib` Node/Bun N-API bridge (excluded from `oms-platform`, deferred to Phase 3 feature extraction). Similarly, of the 7 vendored crates under `/home/oms/oh-my-soup/crates/vendor/`, **6 are pure Rust/C grammar patches** that MUST be preserved (`candle-metal-kernels`, `grep-searcher`, `jaq-core`, `jaq-json`, `jaq-std`, `tree-sitter-go`), while **1 (`vendor/napi`)** is excluded.
+## Scope
 
-However, **N-API-free does not mean isolated**. This audit documents every process-global mutable singleton, OS signal/console ownership hook, direct filesystem/mount/symlink call, process spawn/kill call, ambient environment read, and dynamic library loader across all 13 crates and 6 pure vendored patches, and assigns each crate an explicit RFC-0001 §6.2 remediation strategy before Phase 2 module wrapping:
+oh-my-soup has 14 non-vendored crates in `crates/`:
 
-1. **Instance-Scope Refactor**: Move global caches, env reads, and route tables into explicit instance structs passed through capability/context handles.
-2. **Audited Process Service (`PrivilegedService`)**: Host-owned broker or singleton hardware/mount manager configured only via trusted local configuration.
-3. **Confined RPC Subprocess (`ConfinedNative`)**: Run the crate inside an OS-confined child process (Linux Landlock + seccomp + `NO_NEW_PRIVS` + FD/env hygiene + rlimits) communicating over length-prefixed Protobuf (`oms-wire`), prohibiting cross-domain process reuse.
+- 13 do not use N-API and are audited here: `oms-ast`, `oms-builtins`, `oms-diff`, `oms-edit`, `oms-iso`, `oms-predict`, `oms-shell`, `oms-vcs`, `oms-vfs`, `oms-voice`, `oms-vulkan`, `oms-web` and `oms-xfs`.
+- 1 is the Node/Bun N-API bridge, `oms-natives`. It is [excluded](#excluded-crate).
 
----
+It has 7 vendored crates in `crates/vendor/`:
 
-## 2. Crate Dependency Graph & Single-Workspace Justification (`R23`)
+- 6 are Rust or C grammar patches that must be preserved: `candle-metal-kernels`, `grep-searcher`, `jaq-core`, `jaq-json`, `jaq-std` and `tree-sitter-go`.
+- 1, `vendor/napi`, is [excluded](#excluded-patch).
 
-Inspection of every `Cargo.toml` in `/home/oms/oh-my-soup/crates/` reveals a dense intra-platform DAG with multiple convergent paths:
+A crate without N-API is not necessarily isolated. For the 13 crates and 6 patches, the audit records:
+
+- process-wide mutable state
+- ownership of OS signals and the console
+- direct file system, mount and symlink calls
+- process spawn and kill calls
+- environment reads
+- dynamic library loading
+
+## Remedies
+
+Each crate is assigned one of three remedies. The rest of this document uses the short names.
+
+| Remedy | What it means | Name in `oms-platform-bridge` |
+| --- | --- | --- |
+| Instance scope | Move global caches, environment reads and route tables into instance structs that are passed through capability or context handles | `InstanceScopeRefactor` |
+| Host service | Put the crate behind a broker, or a single hardware or mount manager, that the host owns and that only trusted local configuration can set up (`PrivilegedService`) | `AuditedProcessService` |
+| Confined process | Run the crate in an OS-confined child process that speaks length-prefixed Protobuf (`oms-wire`) and is never reused across authorization domains (`ConfinedNative`) | `ConfinedRpcSubprocess` |
+
+The confinement for a confined process is Linux Landlock, seccomp, `NO_NEW_PRIVS`, file descriptor and environment cleanup, and rlimits.
+
+## Summary
+
+| Crate | Remedy | Main risk |
+| --- | --- | --- |
+| [oms-vfs](#oms-vfs) | Instance scope | Global route table shared by all sessions |
+| [oms-shell](#oms-shell) | Confined process | Owns signals, console and child processes |
+| [oms-builtins](#oms-builtins) | Confined process | Forks, spawns and kills processes |
+| [oms-xfs](#oms-xfs) | Instance scope | Directory cache shared across sessions |
+| [oms-ast](#oms-ast) | Instance scope | Loads unverified WASM grammars |
+| [oms-edit](#oms-edit) | Instance scope | Path check open to symlink swaps |
+| [oms-diff](#oms-diff) | Instance scope | Global GPU worker |
+| [oms-vulkan](#oms-vulkan) | Host service | Loads GPU drivers at run time |
+| [oms-iso](#oms-iso) | Host service | Global mount table |
+| [oms-vcs](#oms-vcs) | Confined process | Runs `git` with the host environment |
+| [oms-predict](#oms-predict) | Host service | Global spelling thread and GPU use |
+| [oms-voice](#oms-voice) | Host service | Opens audio devices |
+| [oms-web](#oms-web) | Instance scope | Cache shared across sessions |
+
+## Dependencies
 
 ```mermaid
 flowchart TD
@@ -51,180 +88,406 @@ flowchart TD
     WEB["oms-web (leaf)"]
 ```
 
-### Exact Intra-Platform Edges (Verified from `Cargo.toml`)
+### Crate edges
 
-| Crate | Source Path | Direct Internal Platform Dependencies | Required Vendored Patches |
-|---|---|---|---|
+These edges come from each crate's `Cargo.toml`.
+
+| Crate | Declared in | Depends on | Patches needed |
+| --- | --- | --- | --- |
 | `oms-ast` | `crates/ast/Cargo.toml:25-26` | `oms-xfs`, `oms-vfs` | `tree-sitter-go` |
 | `oms-builtins` | `crates/builtins/Cargo.toml:66-70,83` | `oms-ast` (optional), `oms-diff`, `oms-xfs`, `oms-vfs`, `oms-iso` (unix/win) | `grep-searcher`, `jaq-core`, `jaq-json`, `jaq-std` |
-| `oms-diff` | `crates/diff/Cargo.toml:16-18` | `oms-vulkan` (`windows`/`linux` little-endian) | — |
-| `oms-edit` | `crates/edit/Cargo.toml:16-18` | `oms-ast`, `oms-diff`, `oms-xfs` | *(transitive via `ast`/`xfs`)* |
-| `oms-iso` | `crates/iso/Cargo.toml:15` | `oms-diff` | *(transitive via `diff`)* |
-| `oms-predict` | `crates/predict/Cargo.toml:22-27` | `oms-vulkan` (`windows`/`linux`) | `candle-metal-kernels` (`macos`, via `candle-core`/`candle-nn`) |
-| `oms-shell` | `crates/shell/Cargo.toml:43-45` | `oms-builtins`, `oms-vcs`, `oms-vfs` | *(transitive via `builtins`)* |
-| `oms-vcs` | `crates/vcs/Cargo.toml:17` | `oms-iso` | *(transitive via `iso`)* |
-| `oms-vfs` | `crates/vfs/Cargo.toml` | *(none — leaf)* | — |
-| `oms-voice` | `crates/voice/Cargo.toml` | *(none — leaf)* | — |
-| `oms-vulkan` | `crates/vulkan/Cargo.toml` | *(none — leaf)* | — |
-| `oms-web` | `crates/web/Cargo.toml` | *(none — leaf)* | — |
+| `oms-diff` | `crates/diff/Cargo.toml:16-18` | `oms-vulkan` (little-endian `windows`/`linux`) | None |
+| `oms-edit` | `crates/edit/Cargo.toml:16-18` | `oms-ast`, `oms-diff`, `oms-xfs` | Through `ast` and `xfs` |
+| `oms-iso` | `crates/iso/Cargo.toml:15` | `oms-diff` | Through `diff` |
+| `oms-predict` | `crates/predict/Cargo.toml:22-27` | `oms-vulkan` (`windows`/`linux`) | `candle-metal-kernels` (`macos`, through `candle-core` and `candle-nn`) |
+| `oms-shell` | `crates/shell/Cargo.toml:43-45` | `oms-builtins`, `oms-vcs`, `oms-vfs` | Through `builtins` |
+| `oms-vcs` | `crates/vcs/Cargo.toml:17` | `oms-iso` | Through `iso` |
+| `oms-vfs` | `crates/vfs/Cargo.toml` | None | None |
+| `oms-voice` | `crates/voice/Cargo.toml` | None | None |
+| `oms-vulkan` | `crates/vulkan/Cargo.toml` | None | None |
+| `oms-web` | `crates/web/Cargo.toml` | None | None |
 | `oms-xfs` | `crates/xfs/Cargo.toml:23` | `oms-vfs` | `grep-searcher` |
 
-### Excluded N-API Crate (NOT part of `oms-platform`)
-- **`oms-natives`** (`crates/natives/Cargo.toml`): `crate-type = ["cdylib"]`, binds `napi`, `napi-derive`, `napi-build`, and OS desktop/accessibility crates (`ashpd`, `atspi`, `xcap`, `mach2`). Remains inside `oh-my-soup` (specialized desktop/browser capabilities deferred to Phase 3).
+### Excluded crate
 
-### Why One `oms-platform` Workspace Is Mandatory
-Splitting `oms-platform` into multiple independent repositories upfront would immediately create release/dependency cycles and `[patch.crates-io]` drift:
-1. **`oms-edit → oms-ast → oms-xfs → oms-vfs`** tightly couples code editing, tree-sitter parsing, fast parallel walking/grep, and virtual FS abstractions.
-2. **`oms-diff → oms-vulkan`** (and `oms-iso → oms-diff`, `oms-vcs → oms-iso`, `oms-builtins → oms-diff + oms-iso`, `oms-edit → oms-diff`) makes `oms-vulkan` a transitive dependency of diffing, workspace isolation, VCS, editing, and shell builtins on Linux/Windows.
-3. **`oms-shell → oms-builtins → {oms-ast, oms-diff, oms-xfs, oms-vfs, oms-iso}`** plus **`oms-shell → oms-vcs → oms-iso`** means shell tooling transitively spans almost the entire platform.
-4. **`[patch.crates-io]` is workspace-root-only in Cargo**: Splitting consumers of `grep-searcher` (`oms-xfs`, `oms-builtins`), `jaq-*` (`oms-builtins`), `tree-sitter-go` (`oms-ast`), and `candle-metal-kernels` (`oms-predict`) across separate repos before publishing forks would silently drop patches in downstream repos and break compilation (`search_push`, cancellation-aware `jaq`, Go 1.26 `new(expr)`).
+`oms-natives` (`crates/natives/Cargo.toml`) stays in `oh-my-soup` and must not enter `oms-platform`.
 
-Keeping one `oms-platform` workspace preserves compilation-unit modularity while respecting RFC-0001's rule: *a crate is a compilation boundary; a repository is a release and ownership boundary*.
+- It is built as `crate-type = ["cdylib"]`.
+- It binds `napi`, `napi-derive` and `napi-build`.
+- It also binds the desktop and accessibility crates `ashpd`, `atspi`, `xcap` and `mach2`.
+- Extracting its desktop and browser features is left for later.
 
----
+### Why one workspace
 
-## 3. Summary Remediation Matrix (All 13 N-API-Free Crates)
+RFC-0001 treats a crate as a compilation boundary, and a repository as a release and ownership boundary. Splitting `oms-platform` into several repositories now would create release and dependency cycles, and the `[patch.crates-io]` entries would drift apart:
 
-| # | Crate | Primary Ambient-Authority / Global-State Risks | Target Remediation Strategy |
-|---|---|---|---|
-| 1 | `oms-vfs` | `TOUCH_ROUTES` global mutable registry (`changes.rs:756`), `current_dir` (`native/mod.rs:130`), `Command::new("where")` (`msys.rs:223`), direct `std::fs` path ops (`changes.rs:114-532`) | **Instance-Scope Refactor** (`TouchRegistry` per session/engine) + replace path-based host reads with `oms-platform-fs-safe` `ConfinedRoot` |
-| 2 | `oms-shell` | Process-wide POSIX `sigaction` & `PENDING` bitmap (`process/signals.rs:24,133-299`), Windows `SetConsoleCtrlHandler` (`process/signals.rs:344-492`) & `Console` modes/codepages (`sys/console.rs:248-249,454,468-473,716-727`), warm interpreter `POOL` (`sys/spawn/unix/warm.rs:113`), `umask` race (`process/host.rs:174`), global `park::REGISTRY` (`sys/park.rs:285`), `libc::kill` / `fork` / `exec`, direct `std::fs` & `UnixStream` | **Confined RPC Subprocess (`ConfinedNative`)** — NEVER embed `oms-shell` in-process with `oms-runtime`; isolate each authorization domain in its own confined subprocess (`oms-tool-shell` in Phase 2) |
-| 3 | `oms-builtins` | `fork()+umask(0)` probe (`host.rs:777-788`), `std::process::Command` (`host.rs:1897`), `libc::kill` (`host.rs:3920`), `libc::sigaction` (`env.rs:1310-1311`), global `COLLATORS` cache (`locale.rs:155`), `RAYON_GLOBAL_POOL_AVAILABLE` (`host.rs:2090`), `PANIC_SCOPE_DEPTH` TLS (`host.rs:2077`), extensive direct `std::fs` / `std::env` / `nix` syscalls | **Confined RPC Subprocess (`ConfinedNative`)** alongside `oms-shell`; disable `jaq_core::unwrap_valr` (`std::process::exit`) |
-| 4 | `oms-xfs` | Cross-session mutable walk `CACHE` (`walk/cache.rs:58`), `SESSIONS` pool (`walk/mod.rs:653`), `mounts::CACHE` + `~/.o2/ovnfs.yml` + `/proc/self/mountinfo` (`fs/mounts.rs:51,226-237,305`), `UnixStream::connect` to external OVNFS daemon (`ovnfs.rs:243`), `PI_WALK_WORKERS` / `OMS_PCRE2_JIT` env vars, direct `std::fs` | **Instance-Scope Refactor** (per-domain `WalkCache` & explicit `WalkConfig`, disable implicit `ovnfs` Unix socket outside trusted config) + **Confined RPC Subprocess** or brokered `ConfinedRoot` for untrusted roots |
-| 5 | `oms-ast` | Global mutable `GRAMMAR_DIR` `RwLock` (`language/grammar.rs:107,141`), global Wasmtime `ENGINE` & TLS `WASM_PARSER` (`language/grammar.rs:106,137`), direct `std::fs::read` of `.wasm` grammars (`language/grammar.rs:189`) and source files (`block.rs:11314,11334`), global cross-session AST `CACHE` (`parse_cache.rs:435`) | **Instance-Scope Refactor** (`AstContext` owning `ParseCache` + verified grammar store, compile with `default-features = false` when WASM grammars aren't needed, feed bytes from brokered `oms-platform-fs-safe` instead of `block.rs` `std::fs`) |
-| 6 | `oms-edit` | Global mutable `RESOLUTION_CACHE` (`modes/hashline/block.rs:36`) and `SyntaxCache` (`modes/hashline/syntax.rs:33`), path-based `std::fs::canonicalize` TOCTOU (`path_policy.rs:373-397`), direct `std::fs::read`/`metadata` (`files.rs:132,219`) | **Instance-Scope Refactor** (instance-scoped caches) + **Brokered I/O** (replace `path_policy.rs` `canonicalize` + `files.rs` `std::fs` with directory-FD `oms-platform-fs-safe::ConfinedRoot` + atomic brokered writes) |
-| 7 | `oms-diff` | `PI_DIFF_DEVICE` env read cached in `LazyLock` (`lib.rs:24-29`), process-global Vulkan `Resident<Compute>` worker (`gpu.rs:29`), conditional `oms-vulkan` link (`Cargo.toml:16-18`) | **Instance-Scope Refactor** (pure CPU Myers diff by default via feature flag; inject device config explicitly; GPU acceleration behind **Audited Process Service** if enabled) |
-| 8 | `oms-vulkan` | Runtime `dlopen` of `libvulkan.so.1` / `vulkan-1.dll` (`lib.rs:48-74`), background GPU warmup/idle threads (`resident.rs:14-38`) | **Audited Process Service (`PrivilegedService`)** or opt-in trusted compute worker; never expose raw Vulkan device creation inside untrusted `ConfinedNative` modules |
-| 9 | `oms-iso` | Global `ACTIVE_MOUNTS` (`overlayfs.rs:177`), `PROJFS_SESSIONS` (`projfs.rs:327`), `LoadLibraryW` (`projfs.rs:242`), spawns `fuse-overlayfs` (`overlayfs.rs:178`) and `btrfs`/`zfs`/`git` CLIs (`btrfs.rs:84`, `zfs.rs:84`, `diff.rs:26`), direct `std::fs` recursive copy/remove (`rcopy.rs:77-413`) | **Audited Process Service (`PrivilegedService`)** — host-owned isolated-workspace provisioner (`SpeculationClass::Isolated`) under explicit operator/runtime control, never exposed directly to plugins |
-| 10 | `oms-vcs` | Spawns `git` CLI (`git/cli.rs:271,458`), `libc::kill` process group termination (`git/cli.rs:685`), reads `LC_ALL`/`PATH`/`GIT_EXEC_PATH` (`git/cli.rs:221`, `git/mutate.rs:1527,1539`), `OnceLock` `BUILT_IN` (`git/mutate.rs:1542`), direct `std::fs` worktree access (`git/diff.rs:1744-1759`, `git/mod.rs:216`) | **Confined RPC Subprocess (`ConfinedNative`)** with explicit repo root confinement + brokered credentials for remote ops (no ambient git credential helper / `PATH` inheritance) |
-| 11 | `oms-predict` | Process-wide macOS AppKit `SPELLING_THREAD` (`apple/appkit.rs:24`), `PI_SMOLLM_DEVICE` env read (`smollm/mod.rs:131`, `smollm/vulkan/mod.rs:342`), direct `std::fs` model/state R/W (`ngram/mod.rs:131-168`, `smollm/config.rs:118`), `oms-vulkan` / Metal GPU | **Audited Process Service (`PrivilegedService`)** for local inference/spelling service with explicit `StateDir`/`DeviceConfig` (no env sniffing) |
-| 12 | `oms-voice` | Process-wide `dlopen` (`libpulse.so.0`, `libasound`) cached in `LazyLock` (`device/linux.rs:79,147,229`, `loopback/linux.rs:75,120`, `device/linux/devices.rs:125,337`), `PULSE_LATENCY_MSEC`/`PULSE_SERVER` env reads (`device/linux.rs:432-436`), direct `std::fs::create_dir_all` (`live.rs:420`) | **Audited Process Service (`PrivilegedService`)** — dedicated audio hardware daemon/service gated by explicit microphone/audio capability grant |
-| 13 | `oms-web` | Process-global mutable `SHARED_CACHE` (`sites/mod.rs:372`) — already provides `Cache::isolated()` (`sites/mod.rs:376`); all other `LazyLock<Regex>` statics (`facts.rs`, `feed.rs`, `sites/*.rs`) are pure immutable regex automata | **Instance-Scope Refactor** — mandate `Cache::isolated()` per session/authorization domain, remove/forbid `Cache::default()` fallback to `SHARED_CACHE`, keep network fetching strictly in Host HTTP/Credential Broker |
+- `oms-edit → oms-ast → oms-xfs → oms-vfs` ties together code editing, tree-sitter parsing, parallel walking and grep, and the virtual file system.
+- `oms-diff → oms-vulkan` makes `oms-vulkan` a transitive dependency on Linux and Windows of everything that uses `oms-diff`: `oms-iso → oms-diff`, `oms-vcs → oms-iso`, `oms-builtins → oms-diff + oms-iso` and `oms-edit → oms-diff`.
+- `oms-shell → oms-builtins → {oms-ast, oms-diff, oms-xfs, oms-vfs, oms-iso}` and `oms-shell → oms-vcs → oms-iso` mean the shell reaches almost the whole platform.
+- Cargo applies `[patch.crates-io]` only from the workspace root. Separate repositories would silently lose the patches until forks are published.
 
----
+Losing the patches would break compilation of the crates that rely on them:
 
-## 4. Detailed Line-Referenced Findings (All 13 Crates)
+- `grep-searcher` (`search_push`) in `oms-xfs` and `oms-builtins`
+- `jaq-*` (cancellation) in `oms-builtins`
+- `tree-sitter-go` (Go 1.26 `new(expr)`) in `oms-ast`
+- `candle-metal-kernels` in `oms-predict`
 
-### 4.1 `oms-vfs` (`crates/vfs`)
-- **`crates/vfs/src/changes.rs:756-807` (`TOUCH_ROUTES`)**: Process-global `LazyLock<Mutex<HashMap<Arc<str>, Arc<RegisteredTouch>>>>` mapping string route IDs to `ChangeCollector` instances. Any code in the same process can register, collide on, or emit frames into another session's route ID.
-  - *Remediation*: **Instance-Scope Refactor** — replace `TOUCH_ROUTES` with a session-owned `TouchRouter` passed explicitly to hooks/collectors; never share a global route table across sessions or authorization domains.
-- **`crates/vfs/src/changes.rs:114, 148-149, 180, 230, 274, 476, 495, 532`**: Direct `std::fs::canonicalize`, `OpenOptions`, `symlink_metadata`, and `read_dir` on raw paths (vulnerable to symlink/rename TOCTOU when used on untrusted workspaces).
-  - *Remediation*: Route host filesystem snapshots through `oms-platform-fs-safe::ConfinedRoot` (`openat2` directory-FD confinement).
-- **`crates/vfs/src/native/mod.rs:130`**: Reads ambient `std::env::current_dir()` to absolutize relative paths.
-  - *Remediation*: **Instance-Scope Refactor** — require an explicit root handle or base path; disallow implicit CWD resolution.
-- **`crates/vfs/src/msys.rs:165, 179, 223`** & **`crates/vfs/src/native/windows.rs:159-160`**: Process-wide `LazyLock` caches of Windows MSYS/Git roots (populated by spawning `std::process::Command::new("where")` at `msys.rs:223`) and `PATHEXT` env var (`native/windows.rs:160`).
-  - *Remediation*: Pass explicit host platform config from the trusted runtime rather than spawning `where` or reading ambient env lazily.
-- **Benign immutable/counter statics**: `crates/vfs/src/file.rs:177` (`NULL_DEVICE_RDEV` read-only `/dev/null` rdev), `crates/vfs/src/fs.rs:112` (`COUNTER: AtomicU64` monotonic ID).
+## Crate findings
 
-### 4.2 `oms-shell` (`crates/shell`)
-`oms-shell` is the highest-authority crate in the platform because an interactive POSIX/zsh shell inherently assumes ownership of process signals, terminals, process groups, and child execution:
-- **`crates/shell/src/process/signals.rs:24, 133-220` (Unix `PENDING` & `sigaction`)**: Process-global `static PENDING: AtomicU64` written by async-signal handler `on_signal`, and `Signals::set` / `Drop` mutating process-wide `libc::sigaction` dispositions (calling `crate::sys::dispositions_changed()`).
-- **`crates/shell/src/process/signals.rs:246-299` (`RuntimeSignals`)**: Resets 12 process-wide signals (`SHELL_SET`: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`, `SIGPIPE`, `SIGALRM`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `SIGCHLD`, `SIGWINCH`, `SIGCONT`) to `SIG_DFL` and restores on drop — directly incompatible with concurrent sessions or hosting inside `oms-runtime`.
-- **`crates/shell/src/process/signals.rs:344-350, 431-492` (Windows console signals)**: Process-global `PENDING`, `TRAPPED`, `IGNORED`, `REGISTERED` atomics + `SetConsoleCtrlHandler`.
-- **`crates/shell/src/sys/console.rs:248-249, 454, 468-473, 495, 622, 716-727` (Windows console ownership)**: Global atomics `CTRL_C_CLAIMED`, `CLAIMS_CTRL_C`, `FORWARD_CTRL_C`; opens process `CONIN$`/`CONOUT$` via `CreateFileW`; mutates process-wide console modes (`SetConsoleMode`) and code pages (`SetConsoleCP`/`SetConsoleOutputCP`); calls `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)` (`console.rs:334`).
-- **`crates/shell/src/sys/spawn/unix/warm.rs:113-121` (`POOL` & `JANITOR`)**: Process-wide pool of warm pre-forked interpreter processes (`warm_python` etc.) shared across callers — direct violation of RFC-0001 §4.3 (*prohibit untrusted process reuse across incompatible authorization domains*).
-- **`crates/shell/src/sys/spawn/unix.rs:108, 520, 524, 860, 1304-1306`**: Process-global spawn mailboxes (`IDLE`), signal disposition generation (`DISPOSITIONS`, `HOST_IGNORED`), and TLS spawn state (`EXEC_ENV`, `ACTIONS`, `ATTRS`).
-- **`crates/shell/src/sys/park.rs:285`**, **`crates/shell/src/sys/fs.rs:1041`**, **`crates/shell/src/sys/pump/orphan.rs:37`**, **`crates/shell/src/sys/spawn/windows.rs:1085`**: Process-wide child exit `REGISTRY`, Windows pending named pipes `PENDING`, orphan pump thread `ORPHANS`, Windows `GROUP_LEADERS`.
-- **`crates/shell/src/process/host.rs:174-175, 376`** & **`crates/shell/src/host.rs:1011`**: Process-wide `libc::umask(0); libc::umask(mask)` race (mutates process umask non-atomically across threads!) and direct `libc::kill`.
-- **`crates/shell/src/bash/vm/zsh/terminfo_db.rs:692, 738, 760, 1054`** & **`crates/shell/src/bash/vm/builtins/zsh_mod_pcre.rs:43`**: Global mutable terminfo `CACHE`, shared static `VARS: Mutex<([i32; 26], [i32; 26])>`, direct `std::fs::read` of terminfo files, global PCRE cache.
-- **`crates/shell/src/git/mod.rs:731, 808`**: Direct `std::process::Command::new("git")` and `std::env::vars_os()`.
-- **Remediation**: **Confined RPC Subprocess (`ConfinedNative`)**. Never link `oms-shell` into `oms-runtime` for executing untrusted commands. Spawn a dedicated confined subprocess per authorization domain with explicit FD/env/cgroup/PID cleanup and zero cross-domain warm-pool sharing.
+Each section gives the source directory, the remedy, the findings and the required changes. Findings marked harmless need no change.
 
-### 4.3 `oms-builtins` (`crates/builtins`)
-- **`crates/builtins/src/host.rs:739, 777-788`**: Forks the host process (`libc::fork()`) solely to read `libc::umask(0)` without racing host threads, caching the result in `static MASK: OnceLock<u32>`. Forking a multi-threaded Tokio host process is hazardous and unacceptable inside `oms-runtime`.
-- **`crates/builtins/src/host.rs:1897, 1901, 3920`**: Direct `std::process::Command::new` and `libc::kill(-pid, signal)`.
-- **`crates/builtins/src/host.rs:2077, 2090`**: TLS `PANIC_SCOPE_DEPTH` (used by `oms-natives` crash hook) and process-global `RAYON_GLOBAL_POOL_AVAILABLE`.
-- **`crates/builtins/src/env.rs:1310-1311`**: Queries `libc::sigaction`.
-- **`crates/builtins/src/locale.rs:155`** & **`crates/builtins/src/ls.rs:4025`**: Process-global `COLLATORS` cache and cached OS `HOSTNAME`.
-- **Direct OS FS / Network / Env**: Hundreds of utility implementations read/write via `std::fs`, query `std::env`, resolve DNS (`hostname.rs:6`), or call `nix`/`windows-sys` directly (`mv.rs:1015` `CreateFileW`).
-- **Remediation**: **Confined RPC Subprocess (`ConfinedNative`)** packaged with `oms-tool-shell` (Phase 2). Any individual pure utility (e.g., `jq` via `jaq-*`) reused standalone MUST run through an explicit instance host and NEVER invoke `jaq_core::unwrap_valr` (see §5.3).
+### oms-vfs
 
-### 4.4 `oms-xfs` (`crates/xfs`)
-- **`crates/xfs/src/walk/cache.rs:58` (`CACHE`)**: Process-global walk result `Cache` (`LazyLock<Cache>`). If shared across sessions or tenants with different `FsRead` grants, one authorization domain could observe cached directory listings from another!
-- **`crates/xfs/src/walk/mod.rs:196, 653`**: Reads ambient `PI_WALK_WORKERS` into `LazyLock` and pools native directory listing buffers in process-global `static SESSIONS: Mutex<Vec<Session>>`.
-- **`crates/xfs/src/fs/mounts.rs:51, 94, 152, 226-237, 305`**: Process-global mount table `CACHE` (`Mutex<Option<(Instant, Arc<Mounts>)>>`), reads `HOME/.o2/ovnfs.yml`, `OVNFS_STATE`, `XDG_STATE_HOME`, and `/proc/self/mountinfo`.
-- **`crates/xfs/src/ovnfs.rs:243`**: Direct `tokio::net::UnixStream::connect(socket)` to an external OVNFS daemon discovered via ambient environment/home config!
-- **`crates/xfs/src/fs/root.rs:20`** & **`crates/xfs/src/ignore.rs:602, 854`**: Reads `std::env::current_dir()` and arbitrary env vars.
-- **`crates/xfs/src/grep/engine.rs:18-19`**: Reads `OMS_PCRE2_JIT` env var into `LazyLock`.
-- **`crates/xfs/src/fs/native/linux.rs:59-62`** & **`crates/xfs/src/fs/native/unix.rs:196`**: Process-wide capability probe caches (`NOATIME`, `NO_STATX`, `STABLE` device list).
-- **Remediation**: **Instance-Scope Refactor** — inject `WalkCache`, `MountTable` (with OVNFS disabled unless explicitly configured by trusted host config), and `SearchConfig` per instance; enforce root confinement via `oms-platform-fs-safe::ConfinedRoot` (or run inside `ConfinedNative` tool subprocesses).
+Source: `crates/vfs`. Remedy: instance scope.
 
-### 4.5 `oms-ast` (`crates/ast`)
-- **`crates/ast/src/language/grammar.rs:106-110, 137, 141-143, 189`**:
-  - Global mutable `static GRAMMAR_DIR: RwLock<Option<PathBuf>>` set via `set_grammar_dir(...)`.
-  - Global Wasmtime `static ENGINE: LazyLock<Engine>` + thread-local `WASM_PARSER`.
-  - Loads arbitrary `.wasm` grammar binaries directly from disk via `std::fs::read(&path)` (`grammar.rs:189`) with no cryptographic digest verification!
-- **`crates/ast/src/parse_cache.rs:435` (`CACHE`)**: Process-global `LazyLock<Mutex<Cache>>` keyed by path/content — potential cross-session data retention / side-channel if shared across domains.
-- **`crates/ast/src/block.rs:11314, 11334`**: Direct `std::fs::metadata(path)` and `std::fs::read_to_string(path)` bypassing any capability broker.
-- **Remediation**: **Instance-Scope Refactor** — build `oms-ast` with `default-features = false` (17 statically linked pure grammars, zero Wasmtime grammar loader) unless WASM grammars are cryptographically verified via `oms-store`; scope `ParseCache` per session/worker instance; feed source buffers via `oms-platform-fs-safe::ConfinedRoot::read_file_bounded` instead of raw paths.
+Findings:
 
-### 4.6 `oms-edit` (`crates/edit`)
-- **`crates/edit/src/modes/hashline/block.rs:36` (`RESOLUTION_CACHE`)** & **`crates/edit/src/modes/hashline/syntax.rs:33` (`CACHE`)**: Process-global mutable `LazyLock<Mutex<...>>` caches retaining parsed AST/block resolution results across calls.
-- **`crates/edit/src/files.rs:132, 219`**: Direct `std::fs::metadata` and `std::fs::read`.
-- **`crates/edit/src/path_policy.rs:373-397`**: Containment check relies on `std::fs::canonicalize` + `std::fs::symlink_metadata` on paths — inherently vulnerable to symlink-swap TOCTOU races between policy check and subsequent `open`/`write`.
-- **Remediation**: **Instance-Scope Refactor** (move `ResolutionCache` & `SyntaxCache` onto an `EditEngine` instance) + **Brokered I/O** (replace `path_policy.rs` + `files.rs` host reads with `oms-platform-fs-safe::ConfinedRoot` directory-FD `openat2`, and route mutations through the Capability Broker).
+- `crates/vfs/src/changes.rs:756-807`: `TOUCH_ROUTES` is a process-wide `LazyLock<Mutex<HashMap<Arc<str>, Arc<RegisteredTouch>>>>` that maps string route IDs to `ChangeCollector` instances. Any code in the process can register a route, collide with one, or send frames into another session's route.
+- `crates/vfs/src/changes.rs:114, 148-149, 180, 230, 274, 476, 495, 532`: calls `std::fs::canonicalize`, `OpenOptions`, `symlink_metadata` and `read_dir` on raw paths. On an untrusted workspace, a symlink or rename between check and use (TOCTOU) can redirect them.
+- `crates/vfs/src/native/mod.rs:130`: reads `std::env::current_dir()` to make relative paths absolute.
+- `crates/vfs/src/msys.rs:165, 179, 223`: caches the Windows MSYS and Git roots in process-wide `LazyLock` values. Line 223 fills them by running `std::process::Command::new("where")`.
+- `crates/vfs/src/native/windows.rs:159-160`: caches the `PATHEXT` environment variable (line 160) in a process-wide `LazyLock`.
+- `crates/vfs/src/file.rs:177`: harmless. `NULL_DEVICE_RDEV` is the read-only device number of `/dev/null`.
+- `crates/vfs/src/fs.rs:112`: harmless. `COUNTER: AtomicU64` hands out increasing IDs.
 
-### 4.7 `oms-diff` (`crates/diff`)
-- **`crates/diff/Cargo.toml:16-18`**: Pulls `oms-vulkan` unconditionally on little-endian Linux/Windows.
-- **`crates/diff/src/lib.rs:24-29`**: Reads `PI_DIFF_DEVICE` env var once into `static DEVICE: LazyLock<Device>`.
-- **`crates/diff/src/gpu.rs:29`**: Process-global `static DEVICE: Resident<Compute> = Resident::new(create)` launching a background Vulkan GPU lifecycle thread.
-- **Remediation**: **Instance-Scope Refactor** — gate `oms-vulkan` behind an optional `gpu` Cargo feature (default off for pure-CPU diffing in confined modules), pass `DiffDevice` explicitly instead of reading `PI_DIFF_DEVICE`, and keep GPU diff dispatch behind an **Audited Process Service** if enabled.
+Required changes:
 
-### 4.8 `oms-vulkan` (`crates/vulkan`)
-- **`crates/vulkan/src/lib.rs:48-74`**: Dynamically loads `libvulkan.so.1` (Linux) or `%SystemDirectory%\vulkan-1.dll` (Windows) via `unsafe { ash::Entry::load_from(loader) }` (`lib.rs:69`), opening direct GPU driver ICDs (`/dev/dri/*` / vendor shared libraries).
-- **`crates/vulkan/src/resident.rs:14-38`**: Spawns long-lived GPU warmup/idle worker threads per `Resident<T>` instance. (Note: `CREATED`/`ATTEMPTS` at `resident.rs:271, 302` are `#[cfg(test)]` only.)
-- **Remediation**: **Audited Process Service (`PrivilegedService`)**. Never load Vulkan ICDs inside untrusted `ConfinedNative` modules (incompatible with strict seccomp/Landlock sandboxes).
+- Replace `TOUCH_ROUTES` with a `TouchRouter` that each session owns and passes to hooks and collectors. Never share a route table across sessions or authorization domains.
+- Take host file system snapshots through `oms-platform-fs-safe::ConfinedRoot`, which confines access to an open directory with `openat2`.
+- Require a root handle or base path. Do not fall back to the current directory.
+- Pass host platform settings in from the trusted runtime instead of running `where` or reading the environment on first use.
 
-### 4.9 `oms-iso` (`crates/iso`)
-- **`crates/iso/src/overlayfs.rs:177-183`**: Process-global `ACTIVE_MOUNTS: LazyLock<Mutex<BTreeMap<PathBuf, MountFlavor>>>`, `FUSE_OVERLAYFS: AtomicBool`, and spawns `fuse-overlayfs` / `mount` / `fusermount` commands.
-- **`crates/iso/src/projfs.rs:242, 327-334`**: Process-global `PROJFS_SESSIONS`, `LOADED` flag, dynamic `LoadLibraryW` of Windows ProjectedFS DLL, reads ambient env (`projfs.rs:85`).
-- **`crates/iso/src/btrfs.rs:84`** & **`crates/iso/src/zfs.rs:84`**: Global `CLI_AVAILABLE` probe caches + CLI invocations (`btrfs`, `zfs`).
-- **`crates/iso/src/rcopy.rs:77-413`** & **`crates/iso/src/diff.rs:26, 89, 310, 435-443`**: Direct `std::fs` recursive copy/remove/walk and `tokio::process::Command`.
-- **Remediation**: **Audited Process Service (`PrivilegedService`)** — host-owned isolated-workspace manager for RFC-0001 `SpeculationClass::Isolated` and sandbox staging, with mount lifecycle bound to an explicit `IsoManager` instance rather than global maps.
+### oms-shell
 
-### 4.10 `oms-vcs` (`crates/vcs`)
-- **`crates/vcs/src/git/cli.rs:221, 271, 458, 685`**: Spawns external `git` binaries (`tokio::process::Command` / `std::process::Command`), reads `LC_ALL`, kills child process groups via `libc::kill`.
-- **`crates/vcs/src/git/mutate.rs:1400, 1527, 1539, 1542`**: Reads ambient `PATH` and `GIT_EXEC_PATH`, caches resolved built-in exec path in `static BUILT_IN: OnceLock<Option<String>>`.
-- **`crates/vcs/src/git/diff.rs:1010, 1744-1759`** & **`crates/vcs/src/git/mod.rs:216`**: Direct `std::fs` reads/metadata/symlink reads on repository paths.
-- **Remediation**: **Confined RPC Subprocess (`ConfinedNative`)** per authorized repository root. Clean environment (no ambient credential helpers / arbitrary `PATH`); route remote network auth through the Host Credential Broker.
+Source: `crates/shell`. Remedy: confined process.
 
-### 4.11 `oms-predict` (`crates/predict`)
-- **`crates/predict/src/apple/appkit.rs:24`**: Process-wide `static SPELLING_THREAD: LazyLock<flume::Sender<Job>>` spawning a dedicated macOS AppKit/Objective-C thread (`NSSpellChecker` + XPC).
-- **`crates/predict/src/smollm/mod.rs:131`** & **`crates/predict/src/smollm/vulkan/mod.rs:342`**: Reads ambient `PI_SMOLLM_DEVICE` env var.
-- **`crates/predict/src/ngram/mod.rs:131-168`** & **`crates/predict/src/smollm/config.rs:118`**: Direct `std::fs` reads/writes/atomic renames on model & state directories.
-- **`crates/predict/src/ngram/web.rs:358`**: Read-only `static PRIOR: LazyLock<Result<WebPrior, String>>` (embedded static prior — benign).
-- **Remediation**: **Audited Process Service (`PrivilegedService`)** for local prediction/inference daemon with explicit config & scoped model/state directories.
+Findings:
 
-### 4.12 `oms-voice` (`crates/voice`)
-- **`crates/voice/src/device/linux.rs:79, 147, 229, 432-436`**, **`crates/voice/src/device/linux/devices.rs:125, 337`**, **`crates/voice/src/loopback/linux.rs:75, 120`**: Process-wide `LazyLock` handles loading `libpulse.so.0` and `libasound` via `libc::dlopen`, reading `PULSE_LATENCY_MSEC` / `PULSE_SERVER` env vars, and opening OS audio capture/playback streams.
-- **`crates/voice/src/live.rs:420`**: Direct `std::fs::create_dir_all`.
-- **Remediation**: **Audited Process Service (`PrivilegedService`)** — dedicated audio device service gated by explicit operator/user media capabilities.
+- This crate holds the most authority of the 13. An interactive POSIX/zsh shell assumes that it owns process signals, terminals, process groups and child execution.
+- `crates/shell/src/process/signals.rs:24, 133-220`: on Unix, `static PENDING: AtomicU64` is process-wide and written by the signal handler `on_signal`. `Signals::set` and its `Drop` change process-wide `libc::sigaction` dispositions and call `crate::sys::dispositions_changed()`.
+- `crates/shell/src/process/signals.rs:246-299`: `RuntimeSignals` resets 12 process-wide signals to `SIG_DFL` and restores them on drop. This is incompatible with concurrent sessions and with running inside `oms-runtime`. The set is `SHELL_SET`: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`, `SIGPIPE`, `SIGALRM`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `SIGCHLD`, `SIGWINCH` and `SIGCONT`.
+- `crates/shell/src/process/signals.rs:344-350, 431-492`: on Windows, the atomics `PENDING`, `TRAPPED`, `IGNORED` and `REGISTERED` are process-wide, and the crate installs a handler with `SetConsoleCtrlHandler`.
+- `crates/shell/src/sys/console.rs:248-249, 454, 468-473, 495, 622, 716-727`: takes over the Windows console.
+  - Keeps the global atomics `CTRL_C_CLAIMED`, `CLAIMS_CTRL_C` and `FORWARD_CTRL_C`.
+  - Opens the process `CONIN$` and `CONOUT$` with `CreateFileW`.
+  - Changes the process-wide console modes (`SetConsoleMode`) and code pages (`SetConsoleCP`, `SetConsoleOutputCP`).
+- `crates/shell/src/sys/console.rs:334`: calls `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)`.
+- `crates/shell/src/sys/spawn/unix/warm.rs:113-121`: `POOL` and `JANITOR` keep a process-wide pool of pre-forked interpreters (such as `warm_python`) that all callers share. RFC-0001 section 4.3 prohibits reusing untrusted processes across incompatible authorization domains.
+- `crates/shell/src/sys/spawn/unix.rs:108, 520, 524, 860, 1304-1306`: holds process-wide spawn mailboxes (`IDLE`), signal disposition state (`DISPOSITIONS`, `HOST_IGNORED`) and thread-local spawn state (`EXEC_ENV`, `ACTIONS`, `ATTRS`).
+- `crates/shell/src/sys/park.rs:285`: `REGISTRY` tracks child exits process-wide.
+- `crates/shell/src/sys/fs.rs:1041`: `PENDING` tracks pending Windows named pipes process-wide.
+- `crates/shell/src/sys/pump/orphan.rs:37`: `ORPHANS` is a process-wide orphan pump thread.
+- `crates/shell/src/sys/spawn/windows.rs:1085`: `GROUP_LEADERS` is process-wide Windows state.
+- `crates/shell/src/process/host.rs:174-175, 376` and `crates/shell/src/host.rs:1011`: run `libc::umask(0); libc::umask(mask)`, which changes the process umask and is not atomic across threads. They also call `libc::kill` directly.
+- `crates/shell/src/bash/vm/zsh/terminfo_db.rs:692, 738, 760, 1054`: keeps a global mutable terminfo `CACHE` and a shared `VARS: Mutex<([i32; 26], [i32; 26])>`, and reads terminfo files with `std::fs::read`.
+- `crates/shell/src/bash/vm/builtins/zsh_mod_pcre.rs:43`: keeps a global PCRE cache.
+- `crates/shell/src/git/mod.rs:731, 808`: calls `std::process::Command::new("git")` and `std::env::vars_os()`.
+- The crate also uses `fork`, `exec`, `std::fs` and `UnixStream` directly.
 
-### 4.13 `oms-web` (`crates/web`)
-- **`crates/web/src/sites/mod.rs:369-382` (`SHARED_CACHE`)**: Process-global `static SHARED_CACHE: LazyLock<Mutex<Store>>` used whenever `Cache::default()` (`Cache(None)`) is chosen. Crucially, `Cache::isolated()` (`sites/mod.rs:376`) already exists!
-- **All other statics (`web/src/facts.rs:288,422`, `web/src/feed.rs:6`, `web/src/sites/*.rs`)**: Pure immutable `LazyLock<Regex>` compiled automata — **zero mutable state, zero ambient I/O**.
-- **Remediation**: **Instance-Scope Refactor** — require `Cache::isolated()` per session/authorization domain and remove the `SHARED_CACHE` default fallback. Because `oms-web` is pure HTML/XML/JSON parsing/extraction (zero HTTP client sockets in `Cargo.toml`!), it is one of the cleanest crates for Phase 2 reuse once `SHARED_CACHE` is eliminated.
+Required changes:
 
----
+- Never link `oms-shell` into `oms-runtime` to run untrusted commands.
+- Start one confined process per authorization domain, as `oms-tool-shell`.
+- Clean up its file descriptors, environment, cgroup and PIDs explicitly.
+- Never share warm interpreters across domains.
 
-## 5. Audit of the 6 Pure Vendored Patches & `[patch.crates-io]` Preservation (`R23`)
+### oms-builtins
 
-From `/home/oms/oh-my-soup/Cargo.toml:40-59`, the workspace applies 7 `[patch.crates-io]` overrides. **Six** are required by the 13 N-API-free crates and MUST be mirrored verbatim into `/home/oms/oms-next/oms-platform/Cargo.toml` (or published as pinned forks) before Phase 2 wires the corresponding `oh-my-soup` crates:
+Source: `crates/builtins`. Remedy: confined process.
 
-| # | Patched Crate | Base Version | Consumers in `oms-platform` | Local Patch Purpose | Ambient Authority Findings |
-|---|---|---|---|---|---|
-| 1 | `candle-metal-kernels` | `0.9.2` | `oms-predict` (`macos`, via `candle-core`/`candle-nn`) | Backports Metal 4.1 shader support (`huggingface/candle#4220`) and propagates shader compilation errors without upgrading Candle (`0.10+` conflicts with `tokenizers`/`safetensors`). | Reads `CANDLE_METAL_COMPUTE_PER_BUFFER`, `CANDLE_METAL_COMMAND_POOL_SIZE` (`src/metal/commands.rs:60,67`) and debug truthy env flags (`src/utils.rs:256`); macOS Metal GPU library load (`src/metal/device.rs:99`). Isolate in `oms-predict` `PrivilegedService`. |
-| 2 | `grep-searcher` | `0.1.18` | `oms-xfs`, `oms-builtins` | Adds chunk-fed async `Searcher::search_push` / `PushSearch` (`src/searcher/push.rs`, `src/line_buffer.rs`) so readiness-driven streams never park a thread on blocking `io::Read`; fixes NUL line-terminator fast-path bug (`src/searcher/core.rs`). | **Clean** — zero globals, zero env/FS/process ambient authority. |
-| 3 | `jaq-core` | `3.1.2` | `oms-builtins` (and patched `jaq-json`, `jaq-std`) | Opt-in cancellation polling (`src/data.rs`), heap pull driver (`src/pull.rs`) bounding recursion depth instead of native stack overflow, jq 1.8.2 grammar/eval/path semantics (`src/filter.rs`, `src/load/`, `src/compile.rs`). | **CRITICAL TRAP**: `src/val.rs:39-47` (`pub fn unwrap_valr`) calls **`std::process::exit(exit_code)`** on a `halt` filter when `feature = "std"` is active! Callers MUST handle `Exn` explicitly (never invoke `unwrap_valr` in-process) or run `jq` in a confined RPC subprocess. |
-| 4 | `jaq-json` | `2.0.3` | `oms-builtins` | Port of jq 1.8.2 incremental parser (`MAX_DEPTH = 10000`, `src/read.rs`), bounded printer (`TOO_DEEP`, `src/write.rs`), jq number/UTF-8 repair & error messages. | **Clean** — zero globals, zero ambient authority. |
-| 5 | `jaq-std` | `3.0.4` | `oms-builtins`, `jaq-json` | jq 1.8.2 stdlib (`src/defs.jq`, `src/lib.rs`), Oniguruma regex (`src/regex.rs`), C-compat `timegm`/`mktime`/`strftime`/`strptime` (`src/time.rs`), `libm` math (`src/math.rs`). | `src/time.rs` reads local timezone semantics via `jiff`/C-compat helpers; otherwise **clean** (no process-global mutable state or FS/net I/O). |
-| 6 | `tree-sitter-go` | `0.25.0` | `oms-ast` | Carries upstream PR #193 grammar fix so Go 1.26 `new(expr)` parses cleanly (`grammar.js`, regenerated `src/parser.c`). | **Clean** — pure C parser table compiled by `cc`, zero ambient authority. |
+Findings:
 
-### Explicitly Excluded Vendored Patch
-- **`crates/vendor/napi` (`3.16.3`)**: Fixes Bun `bun test --isolate` env pinning (`0001-release-superseded-env-handles.patch`), adds `set_external_release_hook` (`0002`), and fixes `AbortSignal` weak-ref leak (`0003`). Only consumed by `oms-natives`. **MUST NOT** be mirrored into `oms-platform`.
+- `crates/builtins/src/host.rs:739, 777-788`: forks the host process with `libc::fork()` only to read `libc::umask(0)` without racing host threads, and caches the result in `static MASK: OnceLock<u32>`. Forking a multi-threaded Tokio host is hazardous and not acceptable inside `oms-runtime`.
+- `crates/builtins/src/host.rs:1897, 1901, 3920`: calls `std::process::Command::new` and `libc::kill(-pid, signal)`.
+- `crates/builtins/src/host.rs:2077, 2090`: keeps the thread-local `PANIC_SCOPE_DEPTH`, which the `oms-natives` crash hook uses, and the process-wide `RAYON_GLOBAL_POOL_AVAILABLE`.
+- `crates/builtins/src/env.rs:1310-1311`: queries `libc::sigaction`.
+- `crates/builtins/src/locale.rs:155`: keeps a process-wide `COLLATORS` cache.
+- `crates/builtins/src/ls.rs:4025`: caches the OS `HOSTNAME`.
+- `crates/builtins/src/hostname.rs:6`: resolves DNS.
+- `crates/builtins/src/mv.rs:1015`: calls `CreateFileW` directly.
+- Hundreds of utility implementations use `std::fs`, `std::env`, `nix` or `windows-sys` directly.
 
-### Exact `[patch.crates-io]` Block Required for Phase 2 Wiring
-When Phase 2 vendors or mirrors the 6 patches into `/home/oms/oms-next/oms-platform/crates/vendor/`, the workspace root `Cargo.toml` MUST preserve:
+Required changes:
+
+- Package this crate with `oms-tool-shell`.
+- If a single utility is reused on its own, such as `jq` through `jaq-*`, run it through an explicit instance host.
+- Never call `jaq_core::unwrap_valr`, which can end the process. See [jaq-core](#jaq-core).
+
+### oms-xfs
+
+Source: `crates/xfs`. Remedy: instance scope.
+
+Findings:
+
+- `crates/xfs/src/walk/cache.rs:58`: `CACHE` is a process-wide walk result `Cache` (`LazyLock<Cache>`). If sessions or tenants with different `FsRead` grants share it, one authorization domain can see directory listings cached for another.
+- `crates/xfs/src/walk/mod.rs:196, 653`: reads `PI_WALK_WORKERS` into a `LazyLock`, and pools directory listing buffers in the process-wide `static SESSIONS: Mutex<Vec<Session>>`.
+- `crates/xfs/src/fs/mounts.rs:51, 94, 152, 226-237, 305`: keeps a process-wide mount table `CACHE` (`Mutex<Option<(Instant, Arc<Mounts>)>>`). Reads `HOME/.o2/ovnfs.yml`, `OVNFS_STATE`, `XDG_STATE_HOME` and `/proc/self/mountinfo`.
+- `crates/xfs/src/ovnfs.rs:243`: connects to an external OVNFS daemon with `tokio::net::UnixStream::connect(socket)`. The daemon is found through the environment and home directory configuration.
+- `crates/xfs/src/fs/root.rs:20` and `crates/xfs/src/ignore.rs:602, 854`: read `std::env::current_dir()` and arbitrary environment variables.
+- `crates/xfs/src/grep/engine.rs:18-19`: reads `OMS_PCRE2_JIT` into a `LazyLock`.
+- `crates/xfs/src/fs/native/linux.rs:59-62` and `crates/xfs/src/fs/native/unix.rs:196`: cache capability probes process-wide (`NOATIME`, `NO_STATX` and the `STABLE` device list).
+- The crate also uses `std::fs` directly.
+
+Required changes:
+
+- Give each instance its own `WalkCache`, `WalkConfig`, `MountTable` and `SearchConfig`. Caches belong to one authorization domain.
+- Keep OVNFS and its Unix socket off unless trusted host configuration turns them on.
+- For untrusted roots, read through `oms-platform-fs-safe::ConfinedRoot`, or run the crate as a confined process.
+
+### oms-ast
+
+Source: `crates/ast`. Remedy: instance scope.
+
+Findings:
+
+- `crates/ast/src/language/grammar.rs:106-110, 137, 141-143, 189`: keeps global grammar state and loads grammars from disk.
+  - `static GRAMMAR_DIR: RwLock<Option<PathBuf>>` (line 107) is global, mutable and set through `set_grammar_dir(...)` (line 141).
+  - `static ENGINE: LazyLock<Engine>` (line 106) is a global Wasmtime engine, used with a thread-local `WASM_PARSER` (line 137).
+  - Line 189 loads any `.wasm` grammar with `std::fs::read(&path)` and does not verify a digest.
+- `crates/ast/src/parse_cache.rs:435`: `CACHE` is a process-wide `LazyLock<Mutex<Cache>>` keyed by path and content. Sharing it across domains could retain data from another session or act as a side channel.
+- `crates/ast/src/block.rs:11314, 11334`: calls `std::fs::metadata(path)` and `std::fs::read_to_string(path)`, which bypasses any capability broker.
+
+Required changes:
+
+- Build `oms-ast` with `default-features = false` unless `oms-store` verifies the WASM grammars cryptographically. That build links 17 grammars statically and has no Wasmtime grammar loader.
+- Add an `AstContext` that owns the `ParseCache` and the verified grammar store, one per session or worker.
+- Pass in source bytes from `oms-platform-fs-safe::ConfinedRoot::read_file_bounded` instead of raw paths.
+
+### oms-edit
+
+Source: `crates/edit`. Remedy: instance scope.
+
+Findings:
+
+- `crates/edit/src/modes/hashline/block.rs:36` (`RESOLUTION_CACHE`) and `crates/edit/src/modes/hashline/syntax.rs:33` (`CACHE`): process-wide mutable `LazyLock<Mutex<...>>` caches that keep parsed syntax and block resolution results across calls.
+- `crates/edit/src/files.rs:132, 219`: calls `std::fs::metadata` and `std::fs::read`.
+- `crates/edit/src/path_policy.rs:373-397`: checks containment with `std::fs::canonicalize` and `std::fs::symlink_metadata`. A symlink swapped in between this check and the later `open` or `write` (TOCTOU) defeats it.
+
+Required changes:
+
+- Move `ResolutionCache` and `SyntaxCache` onto an `EditEngine` instance.
+- Replace the host reads in `path_policy.rs` and `files.rs` with `oms-platform-fs-safe::ConfinedRoot`.
+- Send writes through the capability broker, and make them atomic.
+
+### oms-diff
+
+Source: `crates/diff`. Remedy: instance scope.
+
+Findings:
+
+- `crates/diff/Cargo.toml:16-18`: always pulls in `oms-vulkan` on little-endian Linux and Windows.
+- `crates/diff/src/lib.rs:24-29`: reads `PI_DIFF_DEVICE` once into `static DEVICE: LazyLock<Device>`.
+- `crates/diff/src/gpu.rs:29`: `static DEVICE: Resident<Compute> = Resident::new(create)` is process-wide and starts a background thread that manages the Vulkan GPU.
+
+Required changes:
+
+- Put `oms-vulkan` behind an optional `gpu` Cargo feature that is off by default, so confined modules use the CPU-only Myers diff.
+- Pass a `DiffDevice` in instead of reading `PI_DIFF_DEVICE`.
+- If GPU diffing is enabled, run it behind a host service.
+
+### oms-vulkan
+
+Source: `crates/vulkan`. Remedy: host service.
+
+Findings:
+
+- `crates/vulkan/src/lib.rs:48-74`: loads `libvulkan.so.1` on Linux or `%SystemDirectory%\vulkan-1.dll` on Windows at run time. Line 69 does this with `unsafe { ash::Entry::load_from(loader) }`, which opens GPU drivers directly (`/dev/dri/*` and vendor shared libraries).
+- `crates/vulkan/src/resident.rs:14-38`: starts long-lived GPU warmup and idle threads for each `Resident<T>`.
+- `crates/vulkan/src/resident.rs:271, 302`: harmless. `CREATED` and `ATTEMPTS` exist only under `#[cfg(test)]`.
+
+Required changes:
+
+- Run the crate as a host service or an opt-in trusted compute worker.
+- Never load Vulkan drivers or expose raw device creation inside an untrusted confined process. They do not work with strict seccomp and Landlock sandboxes.
+
+### oms-iso
+
+Source: `crates/iso`. Remedy: host service.
+
+Findings:
+
+- `crates/iso/src/overlayfs.rs:177-183`: keeps the process-wide `ACTIVE_MOUNTS: LazyLock<Mutex<BTreeMap<PathBuf, MountFlavor>>>` and `FUSE_OVERLAYFS: AtomicBool`, and runs `fuse-overlayfs` (line 178), `mount` and `fusermount`.
+- `crates/iso/src/projfs.rs:242, 327-334`: keeps the process-wide `PROJFS_SESSIONS` (line 327) and a `LOADED` flag, and loads the Windows ProjectedFS DLL with `LoadLibraryW` (line 242).
+- `crates/iso/src/projfs.rs:85`: reads the environment.
+- `crates/iso/src/btrfs.rs:84` and `crates/iso/src/zfs.rs:84`: keep global `CLI_AVAILABLE` probe caches and run the `btrfs` and `zfs` commands.
+- `crates/iso/src/rcopy.rs:77-413`: copies and removes directory trees with `std::fs`.
+- `crates/iso/src/diff.rs:26, 89, 310, 435-443`: walks directories with `std::fs` and runs commands with `tokio::process::Command`, including `git` at line 26.
+
+Required changes:
+
+- Run the crate as a host-owned manager of isolated workspaces, for `SpeculationClass::Isolated` (RFC-0001) and sandbox staging.
+- Tie mount lifetimes to an `IsoManager` instance instead of global maps.
+- Keep it under operator or runtime control. Never expose it directly to plugins.
+
+### oms-vcs
+
+Source: `crates/vcs`. Remedy: confined process.
+
+Findings:
+
+- `crates/vcs/src/git/cli.rs:221, 271, 458, 685`: runs external `git` binaries with `tokio::process::Command` and `std::process::Command`, reads `LC_ALL`, and kills child process groups with `libc::kill`.
+- `crates/vcs/src/git/mutate.rs:1400, 1527, 1539, 1542`: reads `PATH` and `GIT_EXEC_PATH`, and caches the resolved path in `static BUILT_IN: OnceLock<Option<String>>`.
+- `crates/vcs/src/git/diff.rs:1010, 1744-1759` and `crates/vcs/src/git/mod.rs:216`: read files, metadata and symlinks in the repository with `std::fs`.
+
+Required changes:
+
+- Run one confined process per authorized repository root.
+- Start it with a clean environment: no inherited credential helpers and no inherited `PATH`.
+- Send authentication for remote operations through the host credential broker.
+
+### oms-predict
+
+Source: `crates/predict`. Remedy: host service.
+
+Findings:
+
+- `crates/predict/src/apple/appkit.rs:24`: `static SPELLING_THREAD: LazyLock<flume::Sender<Job>>` is process-wide and starts a macOS AppKit/Objective-C thread (`NSSpellChecker` and XPC).
+- `crates/predict/src/smollm/mod.rs:131` and `crates/predict/src/smollm/vulkan/mod.rs:342`: read `PI_SMOLLM_DEVICE`.
+- `crates/predict/src/ngram/mod.rs:131-168` and `crates/predict/src/smollm/config.rs:118`: read, write and atomically rename files in the model and state directories with `std::fs`.
+- `crates/predict/src/ngram/web.rs:358`: harmless. `static PRIOR: LazyLock<Result<WebPrior, String>>` is read-only data embedded in the binary.
+- The crate uses the GPU through `oms-vulkan` or Metal.
+
+Required changes:
+
+- Run local prediction, inference and spelling as a host service.
+- Pass in a `StateDir` and `DeviceConfig` instead of reading the environment.
+- Limit the service to its model and state directories.
+
+### oms-voice
+
+Source: `crates/voice`. Remedy: host service.
+
+Findings:
+
+- `crates/voice/src/device/linux.rs:79, 147, 229, 432-436`, `crates/voice/src/device/linux/devices.rs:125, 337` and `crates/voice/src/loopback/linux.rs:75, 120`: use Linux audio directly.
+  - Load `libpulse.so.0` and `libasound` with `libc::dlopen` and keep the handles in process-wide `LazyLock` values.
+  - Read `PULSE_LATENCY_MSEC` and `PULSE_SERVER` (`crates/voice/src/device/linux.rs:432-436`).
+  - Open OS audio capture and playback streams.
+- `crates/voice/src/live.rs:420`: calls `std::fs::create_dir_all`.
+
+Required changes:
+
+- Run the crate as a dedicated audio device service.
+- Require an explicit microphone or audio capability from the operator or user.
+
+### oms-web
+
+Source: `crates/web`. Remedy: instance scope.
+
+Findings:
+
+- `crates/web/src/sites/mod.rs:369-382`: `static SHARED_CACHE: LazyLock<Mutex<Store>>` (line 372) is process-wide and used whenever a caller picks `Cache::default()` (`Cache(None)`).
+- `crates/web/src/sites/mod.rs:376`: `Cache::isolated()` already exists as the alternative.
+- `crates/web/src/facts.rs:288, 422`, `crates/web/src/feed.rs:6` and `crates/web/src/sites/*.rs`: harmless. All other statics are immutable `LazyLock<Regex>` values with no mutable state and no I/O.
+- The crate only parses and extracts HTML, XML and JSON. Its `Cargo.toml` has no HTTP client, so it is one of the easiest crates to reuse once `SHARED_CACHE` is gone.
+
+Required changes:
+
+- Require `Cache::isolated()` for each session or authorization domain.
+- Remove the fallback from `Cache::default()` to `SHARED_CACHE`.
+- Keep network fetching in the host HTTP and credential broker.
+
+## Vendored patches
+
+`Cargo.toml:40-59` in oh-my-soup applies 7 `[patch.crates-io]` overrides. The 13 audited crates need 6 of them. Copy those 6 unchanged into `oms-platform/Cargo.toml`, or publish them as pinned forks, before adding the crates that use them.
+
+| Patch | Base version | Used by | Ambient authority |
+| --- | --- | --- | --- |
+| [candle-metal-kernels](#candle-metal-kernels) | `0.9.2` | `oms-predict` | Environment reads, GPU library |
+| [grep-searcher](#grep-searcher) | `0.1.18` | `oms-xfs`, `oms-builtins` | None |
+| [jaq-core](#jaq-core) | `3.1.2` | `oms-builtins`, `jaq-json`, `jaq-std` | Can exit the process |
+| [jaq-json](#jaq-json) | `2.0.3` | `oms-builtins` | None |
+| [jaq-std](#jaq-std) | `3.0.4` | `oms-builtins`, `jaq-json` | Local time zone |
+| [tree-sitter-go](#tree-sitter-go) | `0.25.0` | `oms-ast` | None |
+
+File paths in the patch sections are relative to the patch's own directory in `crates/vendor/`.
+
+### candle-metal-kernels
+
+Used on `macos` only, through `candle-core` and `candle-nn`.
+
+Purpose:
+
+- Backports Metal 4.1 shader support (`huggingface/candle#4220`).
+- Reports shader compilation errors.
+- Avoids a Candle upgrade, because `0.10+` conflicts with `tokenizers` and `safetensors`.
+
+Findings:
+
+- `src/metal/commands.rs:60,67`: reads `CANDLE_METAL_COMPUTE_PER_BUFFER` and `CANDLE_METAL_COMMAND_POOL_SIZE`.
+- `src/utils.rs:256`: reads debug flags from the environment.
+- `src/metal/device.rs:99`: loads the macOS Metal GPU library.
+
+Keep it inside the `oms-predict` host service.
+
+### grep-searcher
+
+Purpose:
+
+- Adds `Searcher::search_push` and `PushSearch`, which accept input in chunks, so async streams never block a thread on `io::Read` (`src/searcher/push.rs`, `src/line_buffer.rs`).
+- Fixes a bug in the fast path for NUL line terminators (`src/searcher/core.rs`).
+
+Findings: none. It has no global state and does not use the environment, file system or processes.
+
+### jaq-core
+
+Purpose:
+
+- Adds opt-in cancellation polling (`src/data.rs`).
+- Adds a heap-based pull driver that bounds recursion depth instead of overflowing the native stack (`src/pull.rs`).
+- Matches jq 1.8.2 grammar, evaluation and path semantics (`src/filter.rs`, `src/load/`, `src/compile.rs`).
+
+Findings:
+
+- `src/val.rs:39-47`: `pub fn unwrap_valr` calls `std::process::exit(exit_code)` on a `halt` filter when `feature = "std"` is active.
+
+Callers must handle `Exn` themselves and never call `unwrap_valr` in the host process, or run `jq` as a confined process.
+
+### jaq-json
+
+Purpose:
+
+- Ports the jq 1.8.2 incremental parser (`MAX_DEPTH = 10000`, `src/read.rs`).
+- Adds a bounded printer (`TOO_DEEP`, `src/write.rs`).
+- Matches jq number handling, UTF-8 repair and error messages.
+
+Findings: none. It has no global state and no ambient authority.
+
+### jaq-std
+
+Purpose:
+
+- Provides the jq 1.8.2 standard library (`src/defs.jq`, `src/lib.rs`).
+- Uses Oniguruma for regular expressions (`src/regex.rs`).
+- Adds C-compatible `timegm`, `mktime`, `strftime` and `strptime` (`src/time.rs`).
+- Uses `libm` for math (`src/math.rs`).
+
+Findings:
+
+- `src/time.rs`: reads local time zone rules through `jiff` and C-compatible helpers.
+
+It has no other findings: no process-wide mutable state, and no file system or network I/O.
+
+### tree-sitter-go
+
+Purpose:
+
+- Carries upstream PR #193, so that Go 1.26 `new(expr)` parses (`grammar.js`, regenerated `src/parser.c`).
+
+Findings: none. It is a C parser table compiled by `cc`, with no ambient authority.
+
+### Excluded patch
+
+`crates/vendor/napi` (`3.16.3`) must not be copied into `oms-platform`. Only `oms-natives` uses it.
+
+- `0001-release-superseded-env-handles.patch` fixes environment pinning in Bun's `bun test --isolate`.
+- `0002` adds `set_external_release_hook`.
+- `0003` fixes an `AbortSignal` weak reference leak.
+
+### Required patch block
+
+Once the 6 patches are in `oms-platform/crates/vendor/`, the workspace root `Cargo.toml` must contain:
 
 ```toml
 [patch.crates-io]
@@ -236,13 +499,15 @@ jaq-std              = { path = "crates/vendor/jaq-std" }
 tree-sitter-go       = { path = "crates/vendor/tree-sitter-go" }
 ```
 
-*(Note: Never drop any single `jaq-*` entry independently — `jaq-core`, `jaq-json`, and `jaq-std` share custom patched `ValT`/`DataT` traits and must be patched as an atomic triad.)*
+Keep the three `jaq-*` entries together. `jaq-core`, `jaq-json` and `jaq-std` share patched `ValT` and `DataT` traits, so dropping one breaks the others.
 
----
+## What oms-platform provides
 
-## 6. Phase 1 Foundation Provided in `oms-platform`
+These crates let OMS read files and install archives without bringing the unchanged oh-my-soup crates into its trusted code.
 
-To unblock Phase 1 (`oms-runtime` Host Capability Broker and `oms-store` race-resistant archive installer) immediately without pulling un-refactored `oh-my-soup` crates into the trusted computing base:
-
-1. **`crates/oms-platform-fs-safe`**: Zero-ambient-state, instance-scoped, directory-FD-confined (`ConfinedRoot`) filesystem reader, directory lister, lexical path validator, case-collision detector, and atomic two-phase streaming `.tar.gz` extractor backed by Linux `openat2(2)` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`) with `O_NOFOLLOW` component-by-component `openat(2)` fallback.
-2. **`crates/oms-platform-bridge`**: Pure-Rust integration facade re-exporting `oms-platform-fs-safe` and encoding the machine-readable crate & vendor-patch audit manifest ready for Phase 2 crate onboarding.
+- `crates/oms-platform-fs-safe` has no ambient state. `oms-security-runtime` uses it for the workspace file broker, and `oms-store` uses it to install archives.
+  - `ConfinedRoot` reads files and lists directories below one open directory.
+  - It validates relative paths and detects names that differ only by case.
+  - It extracts `.tar.gz` archives in two passes: check everything, then write. If writing fails, it removes what it created.
+  - It uses Linux `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`. Without `openat2`, it opens each path component with `openat(2)` and `O_NOFOLLOW`.
+- `crates/oms-platform-bridge` re-exports `oms-platform-fs-safe` and holds this audit's crate and patch lists as Rust constants.

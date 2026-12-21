@@ -1,6 +1,6 @@
 [package]
 name = "oms-platform-fs-safe"
-description = "Instance-scoped, race-resistant, directory-FD-confined filesystem and archive-extraction library for OMS"
+description = "Confined file reads and .tar.gz extraction for OMS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
