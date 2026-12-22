@@ -622,7 +622,11 @@ fn read_dir_fd_bounded(
         } else {
             format!("{path_label}/{name}")
         };
-        let stat = fstatat_cstr_nofollow(borrowed_dir, c_name, &entry_label)?;
+        let stat = match fstatat_cstr_nofollow(borrowed_dir, c_name, &entry_label) {
+            // Another program removed the entry after `readdir` returned it.
+            Err(FsSafeError::NotFound { .. }) => continue,
+            stat => stat?,
+        };
         let size_bytes = (stat.kind == EntryKind::File).then_some(stat.size_bytes);
         entries.push(DirEntryInfo {
             name,

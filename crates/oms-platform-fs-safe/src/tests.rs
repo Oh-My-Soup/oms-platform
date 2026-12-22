@@ -9,7 +9,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use flate2::{Compression, write::GzEncoder};
@@ -526,6 +526,31 @@ fn a_long_listing_needs_several_calls() {
         assert_eq!(entry.name, name(index));
         assert_eq!(entry.size_bytes, Some(2));
     }
+}
+
+#[test]
+fn a_listing_survives_files_that_disappear_meanwhile() {
+    let tmp = TempTestDir::new("vanishing");
+    fs::write(tmp.path().join("kept"), b"kept").unwrap();
+    let root = ConfinedRoot::open(tmp.path()).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for index in 0..20 {
+                    let path = tmp.path().join(format!("short-lived-{index}"));
+                    fs::write(&path, b"x").unwrap();
+                    fs::remove_file(&path).unwrap();
+                }
+            }
+        });
+        let listings: Vec<_> = (0..500).map(|_| root.list_dir_bounded("", 100)).collect();
+        done.store(true, Ordering::Relaxed);
+        for listing in listings {
+            let entries = listing.unwrap();
+            assert!(entries.iter().any(|entry| entry.name == "kept"));
+        }
+    });
 }
 
 // ── 3. Malicious & Legitimate tar.gz Extraction Security Tests ───────────────

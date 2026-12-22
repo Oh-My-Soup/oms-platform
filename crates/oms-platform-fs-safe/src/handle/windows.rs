@@ -264,7 +264,11 @@ impl DirHandle {
                     truncated = true;
                     break 'listing;
                 }
-                entries.push(self.describe(entry, full_path)?);
+                match self.describe(entry, full_path) {
+                    // Another program removed the entry after it was listed.
+                    Err(FsSafeError::NotFound { .. }) => {}
+                    described => entries.push(described?),
+                }
             }
         }
         entries.sort_by(|left, right| left.name.cmp(&right.name));
