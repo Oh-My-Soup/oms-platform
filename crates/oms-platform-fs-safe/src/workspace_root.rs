@@ -166,9 +166,23 @@ impl WorkspaceBoundary {
     /// the boundary was created. `None` if it still does not exist. On Windows it has no `\\?\`
     /// prefix.
     pub fn canonical_root(&self) -> Option<Cow<'_, Path>> {
-        match &self.canonical_root {
-            Some(root) => Some(Cow::Borrowed(root.as_path())),
-            None => canonicalize(&self.lexical_root).ok().map(Cow::Owned),
+        self.find_canonical_root().ok().flatten()
+    }
+
+    /// Like [`Self::canonical_root`], but only a missing directory gives `None`. After any other
+    /// error the symlinks below the root cannot be checked, so the caller must refuse the path.
+    fn find_canonical_root(&self) -> Result<Option<Cow<'_, Path>>, WorkspacePathError> {
+        if let Some(root) = &self.canonical_root {
+            return Ok(Some(Cow::Borrowed(root)));
+        }
+        match canonicalize(&self.lexical_root) {
+            Ok(root) => Ok(Some(Cow::Owned(root))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(WorkspacePathError::Unresolvable {
+                path: self.lexical_root.clone(),
+                is_symlink: self.lexical_root.is_symlink(),
+                source,
+            }),
         }
     }
 
@@ -178,11 +192,12 @@ impl WorkspaceBoundary {
     ///
     /// # Errors
     ///
-    /// Rejects what [`normalize_without_parent`] rejects, a path outside the root, and a path with an existing part that is a symlink
-    /// out of the workspace or cannot be resolved. If the workspace directory does not exist, there
-    /// are no symlinks to check.
+    /// Rejects what [`normalize_without_parent`] rejects, a path outside the root, and a path with
+    /// an existing part that is a symlink out of the workspace or cannot be resolved. If the
+    /// workspace directory does not exist, there are no symlinks to check. If it cannot be resolved
+    /// for another reason, every path is rejected.
     pub fn resolve(&self, path: &Path) -> Result<ContainedPath, WorkspacePathError> {
-        let canonical_root = self.canonical_root();
+        let canonical_root = self.find_canonical_root()?;
         let canonical_root = canonical_root.as_deref();
         let (root, relative) = self.locate(path, canonical_root)?;
 
@@ -492,6 +507,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn nothing_is_resolved_below_a_root_that_cannot_be_checked() {
+        let dir = TempTestDir::new("workspace-loop");
+        let root = canonicalize(dir.path()).unwrap().join("work");
+        let boundary = WorkspaceBoundary::new(&root).unwrap();
+        // A missing workspace has no symlinks, so its paths are accepted.
+        boundary.resolve(Path::new("a.rs")).unwrap();
+        // A link to itself exists, but does not lead to a directory.
+        if !link_dir(&root, &root) {
+            return;
+        }
+        let refused = boundary.resolve(Path::new("a.rs"));
+        assert!(
+            matches!(
+                refused,
+                Err(WorkspacePathError::Unresolvable {
+                    is_symlink: true,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]
