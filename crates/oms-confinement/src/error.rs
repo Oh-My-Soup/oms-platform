@@ -32,6 +32,19 @@ pub enum ConfinementError {
         resource: &'static str,
         source: io::Error,
     },
+    /// A part of the sandbox is missing on this machine, for example because a service is off.
+    Unavailable {
+        feature: &'static str,
+        source: io::Error,
+    },
+    /// The policy asks for something that the sandbox of this operating system cannot give.
+    UnsupportedPolicy { reason: String },
+    /// Preparing or checking the sandbox failed.
+    SetupFailed {
+        context: &'static str,
+        path: Option<PathBuf>,
+        source: io::Error,
+    },
     /// Spawning the confined child process (or enforcing confinement in `pre_exec`) failed.
     SpawnFailed { source: io::Error },
 }
@@ -97,6 +110,36 @@ impl fmt::Display for ConfinementError {
             Self::RlimitQueryFailed { resource, source } => {
                 write!(f, "failed to query kernel rlimit {resource}: {source}")
             }
+            Self::Unavailable { feature, source } => {
+                write!(
+                    f,
+                    "{feature} is unavailable (refusing to downgrade): {source}"
+                )
+            }
+            Self::UnsupportedPolicy { reason } => {
+                write!(
+                    f,
+                    "the sandbox of this system cannot enforce the policy: {reason}"
+                )
+            }
+            Self::SetupFailed {
+                context,
+                path: Some(path),
+                source,
+            } => {
+                write!(
+                    f,
+                    "sandbox setup failed ({context}) for '{}': {source}",
+                    path.display()
+                )
+            }
+            Self::SetupFailed {
+                context,
+                path: None,
+                source,
+            } => {
+                write!(f, "sandbox setup failed ({context}): {source}")
+            }
             Self::SpawnFailed { source } => {
                 write!(f, "failed to spawn confined child process: {source}")
             }
@@ -111,12 +154,15 @@ impl std::error::Error for ConfinementError {
             | Self::LandlockSetupFailed { source, .. }
             | Self::SeccompUnavailable { source }
             | Self::RlimitQueryFailed { source, .. }
+            | Self::Unavailable { source, .. }
+            | Self::SetupFailed { source, .. }
             | Self::SpawnFailed { source } => Some(source),
             Self::UnsupportedPlatform { .. }
             | Self::UnsupportedArchitecture { .. }
             | Self::InvalidPolicy { .. }
             | Self::InvalidExecPath { .. }
-            | Self::SeccompProgramError { .. } => None,
+            | Self::SeccompProgramError { .. }
+            | Self::UnsupportedPolicy { .. } => None,
         }
     }
 }

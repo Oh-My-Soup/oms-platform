@@ -9,6 +9,11 @@ use std::io;
 
 use crate::{error::ConfinementError, policy::ResourceLimits};
 
+#[cfg(target_os = "linux")]
+type Resource = libc::__rlimit_resource_t;
+#[cfg(target_os = "macos")]
+type Resource = libc::c_int;
+
 /// Precomputed kernel `rlimit` entries ready for zero-allocation `setrlimit` inside `pre_exec`.
 ///
 /// `RLIMIT_NOFILE` is kept separate so it is applied *after* `landlock_restrict_self` closes
@@ -16,10 +21,11 @@ use crate::{error::ConfinementError, policy::ResourceLimits};
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreparedRlimits {
     /// `(resource, rlimit)` pairs applied before Landlock restriction.
-    pre_entries: [Option<(libc::__rlimit_resource_t, libc::rlimit)>; 5],
+    pre_entries: [Option<(Resource, libc::rlimit)>; 5],
     /// `RLIMIT_NOFILE` applied after closing the Landlock ruleset FD.
     nofile: Option<libc::rlimit>,
     /// Current parent `RLIMIT_NOFILE` soft cap (used only if `close_range` fallback is needed).
+    #[cfg(target_os = "linux")]
     parent_nofile_cur: i32,
 }
 
@@ -36,6 +42,8 @@ impl PreparedRlimits {
                 "RLIMIT_FSIZE",
                 limits.max_file_size_bytes,
             ),
+            // macOS refuses a limit below what the process already uses, so it has no such limit.
+            #[cfg(target_os = "linux")]
             (libc::RLIMIT_AS, "RLIMIT_AS", limits.max_address_space_bytes),
             (libc::RLIMIT_CPU, "RLIMIT_CPU", limits.max_cpu_seconds),
             (libc::RLIMIT_NPROC, "RLIMIT_NPROC", limits.max_processes),
@@ -48,6 +56,7 @@ impl PreparedRlimits {
         }
 
         let current_nofile = query_limit(libc::RLIMIT_NOFILE, "RLIMIT_NOFILE")?;
+        #[cfg(target_os = "linux")]
         let parent_nofile_cur = (current_nofile.rlim_cur.min(65_536)) as i32;
 
         let nofile = limits
@@ -57,10 +66,12 @@ impl PreparedRlimits {
         Ok(Self {
             pre_entries,
             nofile,
+            #[cfg(target_os = "linux")]
             parent_nofile_cur,
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn parent_nofile_fallback_cap(&self) -> i32 {
         self.parent_nofile_cur.max(1024)
     }
@@ -96,10 +107,7 @@ impl PreparedRlimits {
     }
 }
 
-fn query_limit(
-    resource: libc::__rlimit_resource_t,
-    name: &'static str,
-) -> Result<libc::rlimit, ConfinementError> {
+fn query_limit(resource: Resource, name: &'static str) -> Result<libc::rlimit, ConfinementError> {
     let mut cur = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -130,7 +138,7 @@ fn clamp_to_current(current: libc::rlimit, requested: u64) -> libc::rlimit {
 }
 
 fn clamped_limit(
-    resource: libc::__rlimit_resource_t,
+    resource: Resource,
     name: &'static str,
     requested: u64,
 ) -> Result<libc::rlimit, ConfinementError> {

@@ -2,22 +2,22 @@
 //! archive-extraction library for OMS (`oms-runtime` Host Capability Broker and
 //! `oms-store` safe archive installer).
 //!
-//! All filesystem operations resolve strictly relative to an open [`ConfinedRoot`]
-//! `OwnedFd` via Linux `openat2(2)` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
-//! RESOLVE_NO_MAGICLINKS`), falling back to `O_NOFOLLOW` component-by-component
-//! `openat(2)` traversal where `openat2(2)` is unavailable.
+//! All filesystem operations resolve strictly relative to an open [`ConfinedRoot`], one name at a
+//! time and without following links, on Linux, macOS and Windows.
 //!
 //! [`WorkspaceBoundary`] is separate: it only checks that a path stays inside a
 //! workspace, for tools that pass the path on instead of opening it here.
 //!
-//! `unsafe` code is denied across the entire crate except inside the minimal,
-//! audited syscall wrapper module [`openat2`].
+//! [`names`] says which names mean the same file on some system.
+//!
+//! `unsafe` code is denied across the crate except inside the system modules below `handle`.
 
 #![deny(unsafe_code)]
 
 mod error;
 mod extract;
-mod openat2;
+mod handle;
+pub mod names;
 mod path;
 mod root;
 mod tar_archive;
@@ -38,5 +38,6 @@ pub use path::{
 };
 pub use root::{BoundedDirListing, BoundedRead, ConfinedRoot, DirEntryInfo, EntryKind};
 pub use workspace_root::{
-    ContainedPath, WorkspaceBoundary, WorkspacePathError, check_path_text, normalize_without_parent,
+    ContainedPath, WorkspaceBoundary, WorkspacePathError, check_path_text,
+    normalize_without_parent, slash_text,
 };

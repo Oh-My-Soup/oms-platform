@@ -1,5 +1,10 @@
 //! Bounded capture of a child's output until it exits, times out or is cancelled.
 
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
 use std::{
     future::Future,
     io, mem,
@@ -8,12 +13,11 @@ use std::{
     time::Duration,
 };
 
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    task::JoinHandle,
-};
-
-use crate::process_group::ProcessGroupChild;
+#[cfg(unix)]
+use self::unix::{Drain, OutputPipe};
+#[cfg(windows)]
+use self::windows::{Drain, OutputPipe};
+use crate::process_tree::ProcessTree;
 
 /// How long each stream may still deliver buffered bytes after the child exited.
 const DRAIN_WINDOW: Duration = Duration::from_millis(200);
@@ -28,9 +32,9 @@ pub enum CaptureEnd {
         /// collection stopped.
         output_incomplete: bool,
     },
-    /// The timeout passed and the process group was killed.
+    /// The timeout passed and the process tree was killed.
     TimedOut,
-    /// The cancellation future completed and the process group was killed.
+    /// The cancellation future completed and the process tree was killed.
     Cancelled,
 }
 
@@ -49,9 +53,9 @@ pub struct CapturedOutput {
 }
 
 /// Collect the piped stdout and stderr of `child` until it exits, `timeout` passes or `cancelled`
-/// completes. On timeout and cancellation the whole process group is killed.
+/// completes. On timeout and cancellation the whole process tree is killed.
 ///
-/// `child` is a [`ProcessGroupChild`] or a [`ConfinedChild`](crate::ConfinedChild). It is dropped at
+/// `child` is a [`ProcessTree`] or a [`ConfinedChild`](crate::ConfinedChild). It is dropped at
 /// the end, so background processes of a confined child are killed and those of a clean child keep
 /// running. Their later output is read and discarded, so that they are not stopped by a closed pipe.
 ///
@@ -60,7 +64,7 @@ pub struct CapturedOutput {
 ///
 /// # Errors
 ///
-/// Fails only if waiting for the child fails.
+/// Fails only if waiting for the child fails, or on Windows if no thread can be started.
 pub async fn capture_output<Child, Cancelled>(
     mut child: Child,
     timeout: Duration,
@@ -68,28 +72,24 @@ pub async fn capture_output<Child, Cancelled>(
     cancelled: Cancelled,
 ) -> io::Result<CapturedOutput>
 where
-    Child: AsMut<ProcessGroupChild>,
+    Child: AsMut<ProcessTree>,
     Cancelled: Future<Output = ()>,
 {
-    let group = child.as_mut();
+    let tree = child.as_mut();
     let capture = Arc::new(Mutex::new(BoundedCapture::new(max_output_bytes)));
-    let stdout_task = group
-        .take_stdout()
-        .map(|reader| tokio::spawn(drain_stream(reader, Arc::clone(&capture), Stream::Stdout)));
-    let stderr_task = group
-        .take_stderr()
-        .map(|reader| tokio::spawn(drain_stream(reader, Arc::clone(&capture), Stream::Stderr)));
+    let stdout_drain = drain(tree.take_stdout(), &capture, Stream::Stdout)?;
+    let stderr_drain = drain(tree.take_stderr(), &capture, Stream::Stderr)?;
 
     let exit_or_interrupt = tokio::select! {
-        status = group.wait() => Ok(status?),
+        status = tree.wait() => Ok(status?),
         () = tokio::time::sleep(timeout) => Err(CaptureEnd::TimedOut),
         () = cancelled => Err(CaptureEnd::Cancelled),
     };
 
     let end = match exit_or_interrupt {
         Ok(status) => {
-            let stdout_complete = finish_drain(stdout_task).await;
-            let stderr_complete = finish_drain(stderr_task).await;
+            let stdout_complete = finish_drain(stdout_drain).await;
+            let stderr_complete = finish_drain(stderr_drain).await;
             CaptureEnd::Exited {
                 status,
                 output_incomplete: !(stdout_complete && stderr_complete),
@@ -100,9 +100,9 @@ where
                 clippy::let_underscore_must_use,
                 reason = "the result is already decided, and dropping the child retries the kill"
             )]
-            let _ = group.kill_group().await;
-            for task in [stdout_task, stderr_task].into_iter().flatten() {
-                task.abort();
+            let _ = tree.kill().await;
+            for drain in [stdout_drain, stderr_drain].into_iter().flatten() {
+                drain.abort();
             }
             interrupt
         }
@@ -124,7 +124,7 @@ struct StreamBuffer {
     seen_bytes: u64,
 }
 
-/// Capture buffer that both drain tasks write to.
+/// Capture buffer that both drains write to.
 #[derive(Debug)]
 struct BoundedCapture {
     remaining: usize,
@@ -155,7 +155,7 @@ impl BoundedCapture {
         self.truncated |= !dropped.is_empty();
     }
 
-    /// Move the output out. A drain task that is still running keeps no further bytes.
+    /// Move the output out. A drain that is still running keeps no further bytes.
     fn take_output(&mut self, end: CaptureEnd) -> CapturedOutput {
         self.remaining = 0;
         CapturedOutput {
@@ -173,32 +173,26 @@ fn lock(capture: &Mutex<BoundedCapture>) -> MutexGuard<'_, BoundedCapture> {
     capture.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn drain_stream<R: AsyncRead + Unpin>(
-    mut reader: R,
-    capture: Arc<Mutex<BoundedCapture>>,
+/// Read `pipe` to its end in the background, also after [`capture_output`] returned.
+fn drain(
+    pipe: Option<impl OutputPipe>,
+    capture: &Arc<Mutex<BoundedCapture>>,
     stream: Stream,
-) {
-    let mut buf = [0u8; 4096];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                #[expect(
-                    clippy::indexing_slicing,
-                    reason = "a read never reports more bytes than the buffer holds"
-                )]
-                let chunk = &buf[..n];
-                lock(&capture).push(chunk, stream);
-            }
-        }
-    }
+) -> io::Result<Option<Drain>> {
+    pipe.map(|pipe| {
+        let capture = Arc::clone(capture);
+        Drain::start(pipe, move |chunk| lock(&capture).push(chunk, stream))
+    })
+    .transpose()
 }
 
-/// Gives a drain task a short grace window to finish buffered pipe bytes after the child exited.
+/// Gives a drain a short grace window to finish buffered pipe bytes after the child exited.
 /// Returns `false` if another process still held the pipe open when the window ended.
-async fn finish_drain(task: Option<JoinHandle<()>>) -> bool {
-    match task {
-        Some(task) => tokio::time::timeout(DRAIN_WINDOW, task).await.is_ok(),
+async fn finish_drain(drain: Option<Drain>) -> bool {
+    match drain {
+        Some(drain) => tokio::time::timeout(DRAIN_WINDOW, drain.finished())
+            .await
+            .is_ok(),
         None => true,
     }
 }

@@ -37,7 +37,7 @@ Each crate is assigned one of three remedies. The rest of this document uses the
 | Host service | Put the crate behind a broker, or a single hardware or mount manager, that the host owns and that only trusted local configuration can set up (`PrivilegedService`) |
 | Confined process | Run the crate in an OS-confined child process that speaks length-prefixed Protobuf (`oms-wire`) and is never reused across authorization domains (`ConfinedNative`) |
 
-The confinement for a confined process is Linux Landlock, seccomp, `NO_NEW_PRIVS`, file descriptor and environment cleanup, and rlimits.
+On Linux, the confinement for a confined process is Landlock, seccomp, `NO_NEW_PRIVS`, file descriptor and environment cleanup, and rlimits.
 
 ## Summary
 

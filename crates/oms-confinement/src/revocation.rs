@@ -14,14 +14,14 @@ use std::{
 
 use tokio::sync::Mutex;
 
-use crate::{child::ConfinedChild, process_group::ProcessGroupChild};
+use crate::{child::ConfinedChild, process_tree::ProcessTree};
 
 /// A confined child shared between its client and [`RevocableChildren`]. Whoever kills the child
 /// first takes it out and leaves `None`.
 pub type ChildSlot = Arc<Mutex<Option<ConfinedChild>>>;
 
-/// Like [`ChildSlot`], for a child without a sandbox that leads its own process group.
-pub type GroupSlot = Arc<Mutex<Option<ProcessGroupChild>>>;
+/// Like [`ChildSlot`], for a child without a sandbox that is the root of its own process tree.
+pub type TreeSlot = Arc<Mutex<Option<ProcessTree>>>;
 
 /// The authority was already revoked, so the child that should be attached was killed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ impl Error for Revoked {}
 pub struct RevocableChildren {
     revoked: AtomicBool,
     attached: Mutex<Vec<ChildSlot>>,
-    attached_groups: Mutex<Vec<GroupSlot>>,
+    attached_trees: Mutex<Vec<TreeSlot>>,
 }
 
 impl RevocableChildren {
@@ -64,13 +64,13 @@ impl RevocableChildren {
         self.attach_to(&self.attached, slot).await
     }
 
-    /// Attach a child without a sandbox so that [`Self::revoke`] kills its process group.
+    /// Attach a child without a sandbox so that [`Self::revoke`] kills its process tree.
     ///
     /// # Errors
     ///
     /// Same as [`Self::attach`].
-    pub async fn attach_group(&self, slot: GroupSlot) -> Result<(), Revoked> {
-        self.attach_to(&self.attached_groups, slot).await
+    pub async fn attach_tree(&self, slot: TreeSlot) -> Result<(), Revoked> {
+        self.attach_to(&self.attached_trees, slot).await
     }
 
     async fn attach_to<Child: KillChild>(
@@ -86,7 +86,7 @@ impl RevocableChildren {
                     clippy::let_underscore_must_use,
                     reason = "best-effort kill: the caller gets Revoked either way and dropping the child retries the kill"
                 )]
-                let _ = child.kill().await;
+                let _ = child.kill_all().await;
             }
             return Err(Revoked);
         }
@@ -94,7 +94,7 @@ impl RevocableChildren {
         Ok(())
     }
 
-    /// Set the revoked flag, then kill every attached child with its process tree or group.
+    /// Set the revoked flag, then kill every attached child with its process tree.
     ///
     /// Returns the exit status of each child killed by this call.
     ///
@@ -107,30 +107,30 @@ impl RevocableChildren {
         let mut attached = self.attached.lock().await;
         let killed = kill_children(&mut attached).await;
         drop(attached);
-        let mut attached_groups = self.attached_groups.lock().await;
-        let killed_groups = kill_children(&mut attached_groups).await;
-        drop(attached_groups);
+        let mut attached_trees = self.attached_trees.lock().await;
+        let killed_trees = kill_children(&mut attached_trees).await;
+        drop(attached_trees);
 
         let mut statuses = killed?;
-        statuses.extend(killed_groups?);
+        statuses.extend(killed_trees?);
         Ok(statuses)
     }
 }
 
 /// A child whose whole process tree can be killed. Tests implement it to make a kill fail.
 trait KillChild {
-    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
+    fn kill_all(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
 }
 
 impl KillChild for ConfinedChild {
-    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+    fn kill_all(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
         self.kill_tree()
     }
 }
 
-impl KillChild for ProcessGroupChild {
-    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
-        self.kill_group()
+impl KillChild for ProcessTree {
+    fn kill_all(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+        self.kill()
     }
 }
 
@@ -148,7 +148,7 @@ async fn kill_children<Child: KillChild>(
         let Some(child) = guard.as_mut() else {
             continue;
         };
-        let outcome = child.kill().await;
+        let outcome = child.kill_all().await;
         match outcome {
             Ok(status) => {
                 *guard = None;
@@ -181,7 +181,7 @@ mod tests {
     }
 
     impl KillChild for FakeChild {
-        fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+        fn kill_all(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
             ready(match self.failures_left.checked_sub(1) {
                 Some(left) => {
                     self.failures_left = left;

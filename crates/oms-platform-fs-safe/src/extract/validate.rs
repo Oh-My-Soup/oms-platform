@@ -5,7 +5,8 @@ use std::io::{self, Read};
 use super::limits::{ArchiveLimits, BoundedGzipStream, ExtractLimits, remap_stream_bomb};
 use crate::{
     error::FsSafeError,
-    path::{CaseCollisionTracker, is_reserved_metadata_component, validate_relative_path},
+    names::name_key,
+    path::{CaseCollisionTracker, is_reserved_metadata_component, validate_archive_path},
     tar_archive::{StrictTarReader, TarEntryHeader, TarEntryKind},
 };
 
@@ -88,10 +89,10 @@ pub(super) fn validate_archive_pass<R: Read>(
     let mut entries = Vec::new();
     let mut total_payload_bytes: u64 = 0;
 
-    let extra_reserved_lower: Vec<String> = limits
+    let extra_reserved_keys: Vec<String> = limits
         .extra_reserved_names
         .iter()
-        .map(|name| name.to_ascii_lowercase())
+        .map(|name| name_key(name))
         .collect();
 
     loop {
@@ -110,7 +111,7 @@ pub(super) fn validate_archive_pass<R: Read>(
             });
         }
 
-        let validated = validate_entry_header(header, limits, &extra_reserved_lower, &mut tracker)?;
+        let validated = validate_entry_header(header, limits, &extra_reserved_keys, &mut tracker)?;
 
         if validated.kind == TarEntryKind::File {
             if validated.size > limits.max_file_bytes {
@@ -167,7 +168,7 @@ pub(super) fn validate_archive_pass<R: Read>(
 fn validate_entry_header(
     header: TarEntryHeader,
     limits: &ExtractLimits,
-    extra_reserved_lower: &[String],
+    extra_reserved_keys: &[String],
     tracker: &mut CaseCollisionTracker,
 ) -> Result<ValidatedEntry, FsSafeError> {
     // Tar directory entries conventionally carry a single trailing '/'. Strip at
@@ -189,7 +190,7 @@ fn validate_entry_header(
         });
     }
 
-    let components = validate_relative_path(normalized_raw)?;
+    let components = validate_archive_path(normalized_raw)?;
     if components.len() > limits.max_path_depth {
         return Err(FsSafeError::ArchiveLimitExceeded {
             limit: "max_path_depth",
@@ -199,11 +200,8 @@ fn validate_entry_header(
     }
 
     for comp in &components {
-        let lower = comp.to_ascii_lowercase();
         if is_reserved_metadata_component(comp)
-            || extra_reserved_lower
-                .iter()
-                .any(|reserved| reserved == &lower)
+            || (!extra_reserved_keys.is_empty() && extra_reserved_keys.contains(&name_key(comp)))
         {
             return Err(FsSafeError::ReservedMetadataPath {
                 path: components.join("/"),

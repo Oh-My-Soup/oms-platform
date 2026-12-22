@@ -1,3 +1,5 @@
+//! The Linux sandbox. The error numbers, `/proc` and the system calls are those of Linux.
+#![cfg(target_os = "linux")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -25,8 +27,9 @@ use std::{
 };
 
 use oms_confinement::{
-    ConfinementError, ConfinementPolicy, ResourceLimits, StdioConfig, kill_process_group,
-    probe_confinement_support, spawn_confined, spawn_confined_with_stdio,
+    ConfinementBackend, ConfinementError, ConfinementPolicy, Guarantee, GuaranteeStatus,
+    ResourceLimits, StdioConfig, kill_process_group, probe_confinement_support, spawn_confined,
+    spawn_confined_with_stdio,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -88,8 +91,15 @@ async fn run_probe_output(policy: &ConfinementPolicy, args: &[&str]) -> (String,
 #[test]
 fn host_kernel_supports_mandatory_confinement() {
     let caps = probe_confinement_support().expect("Linux host must support Landlock + seccomp");
-    assert!(caps.landlock_abi_version >= 1);
-    assert!(caps.seccomp_filter_supported);
+    assert!(matches!(
+        caps.backend,
+        ConfinementBackend::Landlock { abi_version } if abi_version >= 1
+    ));
+    assert!(
+        caps.guarantees
+            .values()
+            .all(|status| *status == GuaranteeStatus::Enforced)
+    );
 }
 
 #[tokio::test]
@@ -346,9 +356,14 @@ async fn test_6_tokio_current_thread_runtime_works_under_confinement() {
     let mut child = spawn_confined(&policy, ["tokio-check"]).expect("spawn tokio-check");
     assert!(child.matches_domain("domain-test-6-tokio"));
     assert!(!child.matches_domain("other-domain"));
-    assert!(child.applied_confinement().landlock_abi_version >= 1);
-    assert!(child.applied_confinement().seccomp_installed);
-    assert!(child.applied_confinement().no_new_privs);
+    let applied = child.applied_confinement();
+    assert!(applied.is_enforced(Guarantee::FileAccess));
+    assert!(applied.is_enforced(Guarantee::NetworkDenied));
+    assert!(applied.is_enforced(Guarantee::PrivilegeGainDenied));
+    assert_eq!(
+        applied.guarantees.get(&Guarantee::CpuTimeLimit),
+        Some(&GuaranteeStatus::NotRequested)
+    );
 
     {
         let stdin = child.stdin().expect("piped stdin");
@@ -504,7 +519,7 @@ async fn kill_tree_terminates_process_group_and_is_idempotent() {
     let mut child = spawn_confined(&policy, ["sleep-forever"]).expect("spawn sleep-forever");
     let expected_pid =
         i32::try_from(child.id().expect("child pid")).expect("child pid fits in i32");
-    let expected_group = child.pgid();
+    let expected_group = i32::try_from(child.applied_confinement().pid).expect("fits in i32");
     assert_eq!(expected_pid, expected_group);
 
     // Verify child started in its own process group distinct from parent's pgid.

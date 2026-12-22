@@ -1,0 +1,29 @@
+[package]
+name = "oms-platform-ipc"
+description = "Local connections between programs of the same user"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+oms-platform-user.workspace = true
+tokio = { version = "1", features = ["net"] }
+
+[target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
+tokio = { version = "1", features = ["time"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+
+[lints]
+workspace = true

@@ -6,7 +6,7 @@ mod validate;
 mod write;
 
 #[cfg(test)]
-pub(crate) use write::extract_tar_gz_confined_with_strategy;
+pub(crate) use write::extract_tar_gz_confined_with;
 
 pub use self::{
     limits::{ArchiveLimits, ExtractLimits},

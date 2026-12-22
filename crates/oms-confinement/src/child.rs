@@ -2,36 +2,34 @@
 
 use std::{io, process::ExitStatus};
 
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
-use crate::{policy::AppliedConfinement, process_group::ProcessGroupChild};
+use crate::{applied::AppliedConfinement, process_tree::ProcessTree};
 
-/// A running OS-confined child process with dedicated process-group cleanup and
+/// A running OS-confined child process with cleanup of its whole process tree and
 /// authorization-domain tagging.
 ///
-/// Dropping a `ConfinedChild` immediately sends `SIGKILL` to its entire process group
-/// (`-pgid`) unless the process group has already been signaled, ensuring neither
-/// the leader nor any orphaned grandchildren can outlive supervision.
+/// Dropping a `ConfinedChild` immediately kills its whole process tree (the process group on Unix,
+/// the job object on Windows) unless that was already done, ensuring neither the leader nor any
+/// orphaned grandchildren can outlive supervision.
 #[derive(Debug)]
 pub struct ConfinedChild {
-    group: ProcessGroupChild,
+    tree: ProcessTree,
     applied: AppliedConfinement,
 }
 
 impl ConfinedChild {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn new(group: ProcessGroupChild, applied: AppliedConfinement) -> Self {
-        Self { group, applied }
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        expect(dead_code, reason = "nothing is started without a sandbox")
+    )]
+    pub(crate) fn new(tree: ProcessTree, applied: AppliedConfinement) -> Self {
+        Self { tree, applied }
     }
 
     /// OS process ID of the confined child (`None` after the process has been reaped).
     pub fn id(&self) -> Option<u32> {
-        self.group.id()
-    }
-
-    /// Process group ID (`pgid`) created via `setpgid(0, 0)` for whole-tree cleanup.
-    pub fn pgid(&self) -> i32 {
-        self.applied.pgid
+        self.tree.id()
     }
 
     /// Authorization domain identifier bound to this confined process (RFC-0001 §4.3, B5).
@@ -51,66 +49,56 @@ impl ConfinedChild {
 
     /// Borrow the child's piped `stdin`, if present.
     pub fn stdin(&mut self) -> Option<&mut ChildStdin> {
-        self.group.leader_mut().stdin.as_mut()
+        self.tree.leader_mut().stdin.as_mut()
     }
 
     /// Borrow the child's piped `stdout`, if present.
     pub fn stdout(&mut self) -> Option<&mut ChildStdout> {
-        self.group.leader_mut().stdout.as_mut()
+        self.tree.leader_mut().stdout.as_mut()
     }
 
     /// Borrow the child's piped `stderr`, if present.
     pub fn stderr(&mut self) -> Option<&mut ChildStderr> {
-        self.group.leader_mut().stderr.as_mut()
+        self.tree.leader_mut().stderr.as_mut()
     }
 
     /// Take ownership of the child's piped `stdin` (e.g. to hand to an `oms-wire` writer task).
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.group.take_stdin()
+        self.tree.take_stdin()
     }
 
     /// Take ownership of the child's piped `stdout` (e.g. to hand to an `oms-wire` reader task).
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.group.take_stdout()
+        self.tree.take_stdout()
     }
 
     /// Take ownership of the child's piped `stderr`.
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.group.take_stderr()
-    }
-
-    /// Immutable reference to the underlying `tokio::process::Child`.
-    pub fn inner(&self) -> &Child {
-        self.group.leader()
-    }
-
-    /// Mutable reference to the underlying `tokio::process::Child`.
-    pub fn inner_mut(&mut self) -> &mut Child {
-        self.group.leader_mut()
+        self.tree.take_stderr()
     }
 
     /// Non-blocking poll for child termination.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.group.try_wait()
+        self.tree.try_wait()
     }
 
     /// Wait asynchronously for the confined child to exit and reap it.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.group.wait().await
+        self.tree.wait().await
     }
 
-    /// Immediately send `SIGKILL` to the child's entire process group (`-pgid`) without awaiting reap.
+    /// Immediately kill the child's whole process tree without awaiting reap.
     ///
-    /// The group is signaled even if the leader process was already reaped via `wait()` /
-    /// `try_wait()`, so orphaned grandchildren are still killed. A group that was killed before is
-    /// not signaled again.
+    /// The tree is killed even if the leader process was already reaped via `wait()` /
+    /// `try_wait()`, so orphaned grandchildren are still killed. A tree that was killed before is
+    /// not killed again.
     pub fn start_kill_tree(&mut self) -> io::Result<()> {
-        self.group.start_kill_group_even_if_reaped()
+        self.tree.start_kill_even_if_reaped()
     }
 
-    /// Send `SIGKILL` to the entire confined process group (`-pgid`) and cleanly reap the child.
+    /// Kill the entire confined process tree and cleanly reap the child.
     ///
-    /// Always signals `-pgid` once (even if `wait()`/`try_wait()` already reaped the leader child),
+    /// Always kills the tree once (even if `wait()`/`try_wait()` already reaped the leader child),
     /// and remains idempotent across subsequent calls.
     pub async fn kill_tree(&mut self) -> io::Result<ExitStatus> {
         self.start_kill_tree()?;
@@ -119,9 +107,9 @@ impl ConfinedChild {
 }
 
 /// Access for [`capture_output`](crate::capture_output), which handles both kinds of children.
-impl AsMut<ProcessGroupChild> for ConfinedChild {
-    fn as_mut(&mut self) -> &mut ProcessGroupChild {
-        &mut self.group
+impl AsMut<ProcessTree> for ConfinedChild {
+    fn as_mut(&mut self) -> &mut ProcessTree {
+        &mut self.tree
     }
 }
 

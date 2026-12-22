@@ -13,11 +13,11 @@ pub enum FsSafeError {
     PathTraversal { path: String },
     /// An archive attempted to extract a reserved host/store metadata path.
     ReservedMetadataPath { path: String },
-    /// A symlink or magiclink was encountered and rejected (`ELOOP` /
-    /// `RESOLVE_NO_SYMLINKS` / `O_NOFOLLOW` / symlink archive entry).
+    /// A link was encountered and rejected: a symlink, a Linux magic link, or a Windows junction
+    /// or other reparse point that stands for another file.
     SymlinkBlocked { path: String },
-    /// Kernel `RESOLVE_BENEATH` rejected a path attempting to escape the
-    /// confined root (`EXDEV`).
+    /// A path would leave the confined root (`EXDEV` from Linux `openat2(2)`), or a name opened
+    /// a file with another name (a Windows short name).
     PathEscape { path: String },
     /// The target resolved to a non-regular file (directory, FIFO, device,
     /// socket, symlink).
@@ -26,7 +26,7 @@ pub enum FsSafeError {
     NotADirectory { path: String },
     /// Entry does not exist under the confined root.
     NotFound { path: String },
-    /// Target path already exists (`O_CREAT | O_EXCL` or `mkdirat`).
+    /// Target path already exists and is never opened or replaced.
     AlreadyExists { path: String },
     /// OS denied access to the requested entry.
     PermissionDenied { path: String },

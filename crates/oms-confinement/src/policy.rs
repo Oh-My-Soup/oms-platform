@@ -2,7 +2,7 @@ use std::{path::PathBuf, process::Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::ConfinementError;
+use crate::{applied::Guarantee, error::ConfinementError};
 
 /// Default maximum number of open file descriptors (`RLIMIT_NOFILE`).
 pub const DEFAULT_MAX_OPEN_FILES: u64 = 64;
@@ -153,12 +153,16 @@ pub struct ConfinementPolicy {
     ///
     /// While it is empty, all changes of mode, owner, timestamps and extended attributes are
     /// denied. Otherwise Landlock cannot limit such changes to these paths, so the process can
-    /// make them wherever the user can.
+    /// make them wherever the user can. macOS limits them to these paths.
     pub read_write_paths: Vec<PathBuf>,
     /// Whether network socket syscalls are permitted (default `false`).
     pub allow_network: bool,
     /// Whether `allow_network` also permits local `AF_UNIX` sockets (default `true`). Local
-    /// services such as D-Bus can start programs outside the sandbox.
+    /// services such as D-Bus can start programs outside the sandbox. macOS always allows the
+    /// socket of `mDNSResponder`, which resolves names. Windows denies loopback connections and
+    /// sockets outside the sandbox in any case.
+    ///
+    /// This covers connecting only. On Linux and macOS a program cannot create a socket file.
     #[serde(default = "default_true")]
     pub allow_unix_sockets: bool,
     /// Whether spawning child processes is permitted (default `false`).
@@ -182,15 +186,22 @@ pub struct ConfinementPolicy {
     /// Non-empty authorization domain identifier preventing process pools from
     /// reusing a confined process across incompatible authorization domains (RFC-0001 B5).
     pub authorization_domain_id: String,
-    /// Optional working directory for the confined child. Defaults to `/` when `None`.
+    /// Digest of the program, if the caller knows it. On Windows the sandbox is named after it and
+    /// the authorization domain, so that two versions of a program share nothing.
+    #[serde(default)]
+    pub artifact_digest: Option<String>,
+    /// Optional working directory for the confined child. Defaults to `/` when `None`, and to the
+    /// system folder on Windows.
     pub working_dir: Option<PathBuf>,
     /// Automatically include standard Linux dynamic-linker/shared-library paths
     /// (`/lib`, `/lib64`, `/usr/lib`, `/usr/lib64`, `/etc/ld.so.cache`, `/etc/ld.so.conf`,
-    /// `/etc/ld.so.conf.d`) in the Landlock read+exec allowlist (default `true`).
+    /// `/etc/ld.so.conf.d`) in the Landlock read+exec allowlist (default `true`). On macOS these are
+    /// the system libraries, the frameworks and the loader. On Windows they can always be read, so
+    /// `false` is refused.
     pub include_system_libs: bool,
     /// Allow read-only access strictly to the child's own `/proc/self/status` pseudo-file
     /// (for self-verification of `NoNewPrivs`/`Seccomp` without granting `/proc` or
-    /// `/proc/self/environ`/`maps`). Default: `true`.
+    /// `/proc/self/environ`/`maps`). Default: `true`. No effect on macOS and Windows.
     pub allow_proc_self_status: bool,
 }
 
@@ -215,6 +226,7 @@ impl ConfinementPolicy {
             rlimits: ResourceLimits::default(),
             allowed_env: Vec::new(),
             authorization_domain_id: authorization_domain_id.into(),
+            artifact_digest: None,
             working_dir: None,
             include_system_libs: true,
             allow_proc_self_status: true,
@@ -313,6 +325,12 @@ impl ConfinementPolicy {
         self
     }
 
+    /// Name the program by the digest of its artifact.
+    pub fn with_artifact_digest(mut self, digest: impl Into<String>) -> Self {
+        self.artifact_digest = Some(digest.into());
+        self
+    }
+
     /// Set the child's working directory.
     pub fn with_working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.working_dir = Some(dir.into());
@@ -383,41 +401,33 @@ impl ConfinementPolicy {
         Ok(())
     }
 
+    /// Whether this policy asks for `guarantee`. Everything that no field turns off is always
+    /// asked for.
+    pub(crate) fn requests(&self, guarantee: Guarantee) -> bool {
+        match guarantee {
+            Guarantee::NetworkDenied => !self.allow_network,
+            Guarantee::SubprocessesDenied => !self.allow_subprocess,
+            Guarantee::MemoryLimit => self.rlimits.max_address_space_bytes.is_some(),
+            Guarantee::CpuTimeLimit => self.rlimits.max_cpu_seconds.is_some(),
+            Guarantee::FileSizeLimit => self.rlimits.max_file_size_bytes.is_some(),
+            Guarantee::OpenFilesLimit => self.rlimits.max_open_files.is_some(),
+            Guarantee::ProcessCountLimit => self.rlimits.max_processes.is_some(),
+            Guarantee::CoreDumpsDisabled => self.rlimits.disable_core_dumps,
+            Guarantee::FileAccess
+            | Guarantee::OtherProcessesProtected
+            | Guarantee::KernelInterfacesReduced
+            | Guarantee::PrivilegeGainDenied
+            | Guarantee::TreeCleanup
+            | Guarantee::DiesWithHost
+            | Guarantee::CleanEnvironment
+            | Guarantee::CleanHandles => true,
+        }
+    }
+
     /// Returns `true` iff two policies share the exact same `authorization_domain_id`
     /// and identical confinement boundaries, permitting process-pool reuse without
     /// crossing authorization domains (RFC-0001 §4.3, B5).
     pub fn is_domain_compatible(&self, other: &Self) -> bool {
         !self.authorization_domain_id.trim().is_empty() && self == other
     }
-}
-
-/// Summary of the kernel confinement mechanisms actually verified and applied
-/// to a spawned [`crate::ConfinedChild`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public serialized fields, each reporting an independent confinement setting"
-)]
-pub struct AppliedConfinement {
-    pub authorization_domain_id: String,
-    pub exec_path: PathBuf,
-    pub pid: u32,
-    pub pgid: i32,
-    pub landlock_abi_version: u32,
-    pub seccomp_installed: bool,
-    pub no_new_privs: bool,
-    pub pdeathsig_installed: bool,
-    pub allow_network: bool,
-    pub allow_subprocess: bool,
-}
-
-/// Kernel confinement capabilities reported by [`crate::probe_confinement_support`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfinementCapabilities {
-    /// Highest Landlock ABI version supported by the running kernel (>= 1).
-    pub landlock_abi_version: u32,
-    /// Whether `SECCOMP_SET_MODE_FILTER` with `RET_ERRNO` and `RET_KILL_PROCESS` is available.
-    pub seccomp_filter_supported: bool,
-    /// Whether `close_range(..., CLOSE_RANGE_CLOEXEC)` is supported natively by the kernel.
-    pub close_range_supported: bool,
 }

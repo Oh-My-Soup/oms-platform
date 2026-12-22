@@ -1,11 +1,6 @@
 //! Pass 2: extraction of a validated archive below an open root, with rollback on failure.
 
-use std::{
-    fs::File,
-    io::Write,
-    os::fd::{AsFd, OwnedFd},
-    path::Path,
-};
+use std::{io::Write, path::Path};
 
 use super::{
     limits::{BoundedGzipStream, ExtractLimits, remap_stream_bomb},
@@ -13,11 +8,8 @@ use super::{
 };
 use crate::{
     error::FsSafeError,
-    openat2::{
-        OpenStrategy, create_root_dir_strict, fchmod_fd, fstat_fd, mkdir_component_confined,
-        open_component_confined, remove_empty_dir_strict, unlink_component_confined,
-    },
-    root::{ConfinedRoot, EntryKind},
+    handle::DirHandle,
+    root::ConfinedRoot,
     tar_archive::{StrictTarReader, TarEntryKind},
 };
 
@@ -38,7 +30,7 @@ pub struct ExtractReport {
 
 /// Extracts a `.tar.gz` archive strictly beneath `dest_root` with two-phase
 /// validation, streaming decompression bomb protection, lexical + case-collision
-/// enforcement, and directory-FD `openat2(2)` confinement.
+/// enforcement, and confinement below the opened `dest_root`.
 ///
 /// ### Security Guarantees
 /// 1. **Zero Artifacts on Validation Failure**: Pass 1 streams and validates the
@@ -47,30 +39,31 @@ pub struct ExtractReport {
 ///    file/dir conflicts, entry count, per-file size, cumulative payload size,
 ///    and hard stream decompression ceiling) BEFORE performing any filesystem
 ///    writes.
-/// 2. **Confined Directory-FD Writes + Rollback**: Pass 2 opens `dest_root` via
-///    [`ConfinedRoot`] (rejecting symlinks), creates intermediate directories
-///    with mode `0o700`, and creates files with `O_CREAT | O_EXCL | O_NOFOLLOW`
-///    via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`
-///    with restricted permissions (`0o600` non-executable, `0o700` executable if
-///    permitted). If any OS error occurs mid-extraction, every file and directory
-///    created by this call is rolled back via directory-FD `unlinkat`.
+/// 2. **Confined writes with rollback**: Pass 2 opens `dest_root` as a
+///    [`ConfinedRoot`] (rejecting links), creates every file and directory by name
+///    relative to its open parent directory, never follows a link and never opens an
+///    existing file. New files and directories belong to the current user only: modes
+///    `0o700` and `0o600` on Unix (`0o700` for executable files if permitted), an
+///    owner-only access list on Windows. If any OS error occurs mid-extraction, every
+///    file and directory created by this call is removed again.
 pub fn extract_tar_gz_confined(
     tar_gz_bytes: &[u8],
     dest_root: &Path,
     limits: ExtractLimits,
 ) -> Result<ExtractReport, FsSafeError> {
-    extract_tar_gz_confined_with_strategy(tar_gz_bytes, dest_root, limits, OpenStrategy::Auto)
+    extract_tar_gz_confined_with(tar_gz_bytes, dest_root, limits, ConfinedRoot::open)
 }
 
 #[expect(
     clippy::needless_pass_by_value,
     reason = "mirrors the by-value signature of the public extract_tar_gz_confined"
 )]
-pub(crate) fn extract_tar_gz_confined_with_strategy(
+/// `open_root` opens `dest_root`; tests use it to choose the system call.
+pub(crate) fn extract_tar_gz_confined_with(
     tar_gz_bytes: &[u8],
     dest_root: &Path,
     limits: ExtractLimits,
-    strategy: OpenStrategy,
+    open_root: fn(&Path) -> Result<ConfinedRoot, FsSafeError>,
 ) -> Result<ExtractReport, FsSafeError> {
     if tar_gz_bytes.is_empty() {
         return Err(FsSafeError::InvalidArchive {
@@ -81,34 +74,24 @@ pub(crate) fn extract_tar_gz_confined_with_strategy(
     // ── Pass 1: Zero-write streaming validation ───────────────────────────────
     let validated = validate_archive_pass(tar_gz_bytes, &limits)?;
 
-    // ── Pass 2: Confined directory-FD extraction with rollback ────────────────
+    // ── Pass 2: Confined extraction with rollback ─────────────────────────────
     let mut created_root = false;
-    let root = match open_root_with_strategy(dest_root, strategy) {
+    let root = match open_root(dest_root) {
         Ok(root) => root,
         Err(FsSafeError::NotFound { .. }) => {
-            create_root_dir_strict(dest_root, 0o700)?;
+            DirHandle::create_root(dest_root)?;
             created_root = true;
-            let opened = match open_root_with_strategy(dest_root, strategy) {
+            match open_root(dest_root) {
                 Ok(reopened) => reopened,
                 Err(err) => {
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "best-effort cleanup; the open error is returned"
                     )]
-                    let _ = remove_empty_dir_strict(dest_root);
+                    let _ = DirHandle::remove_root(dest_root);
                     return Err(err);
                 }
-            };
-            if let Err(err) = fchmod_fd(opened.root_fd(), 0o700, &dest_root.display().to_string()) {
-                drop(opened);
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup; the fchmod error is returned"
-                )]
-                let _ = remove_empty_dir_strict(dest_root);
-                return Err(err);
             }
-            opened
         }
         Err(err) => return Err(err),
     };
@@ -124,21 +107,10 @@ pub(crate) fn extract_tar_gz_confined_with_strategy(
                     clippy::let_underscore_must_use,
                     reason = "best-effort rollback; the extraction error is returned"
                 )]
-                let _ = remove_empty_dir_strict(dest_root);
+                let _ = DirHandle::remove_root(dest_root);
             }
             Err(err)
         }
-    }
-}
-
-fn open_root_with_strategy(
-    dest_root: &Path,
-    strategy: OpenStrategy,
-) -> Result<ConfinedRoot, FsSafeError> {
-    match strategy {
-        OpenStrategy::Auto => ConfinedRoot::open(dest_root),
-        #[cfg(test)]
-        OpenStrategy::ForceOpenatFallback => ConfinedRoot::open_with_fallback(dest_root),
     }
 }
 
@@ -174,7 +146,7 @@ fn extract_pass(
 
         match expected.kind {
             TarEntryKind::Directory => {
-                let _dir_fd = ensure_dir_chain_confined(root, &expected.components, rollback)?;
+                let _dir = ensure_dir_chain_confined(root, &expected.components, rollback)?;
                 dirs_extracted += 1;
             }
             TarEntryKind::File => {
@@ -186,39 +158,19 @@ fn extract_pass(
                             path: expected.canonical_path.clone(),
                             reason: "path components must not be empty".to_owned(),
                         })?;
-                let parent_fd = if parents.is_empty() {
+                let parent = if parents.is_empty() {
                     None
                 } else {
                     Some(ensure_dir_chain_confined(root, parents, rollback)?)
                 };
-                let parent_ref = parent_fd
-                    .as_ref()
-                    .map_or_else(|| root.root_fd(), AsFd::as_fd);
-
-                let mode: libc::mode_t =
-                    if limits.allow_executable_files && (expected.mode & 0o111) != 0 {
-                        0o700
-                    } else {
-                        0o600
-                    };
-
-                // Atomic O_CREAT | O_EXCL | O_NOFOLLOW via openat2(RESOLVE_BENEATH |
-                // RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS): never follows symlinks
-                // and never overwrites an existing file.
-                let file_fd = open_component_confined(
-                    parent_ref,
+                let executable = limits.allow_executable_files && (expected.mode & 0o111) != 0;
+                let mut file = parent.as_ref().unwrap_or(root.directory()).create_file(
                     leaf,
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-                    mode,
+                    executable,
                     &expected.canonical_path,
-                    root.strategy(),
                 )?;
                 rollback.record_file(expected.components.clone());
 
-                // Enforce exact restricted permissions independent of process umask.
-                fchmod_fd(file_fd.as_fd(), mode, &expected.canonical_path)?;
-
-                let mut file = File::from(file_fd);
                 reader
                     .copy_current_payload(expected.size, |chunk| {
                         file.write_all(chunk).map_err(|source| FsSafeError::Io {
@@ -249,53 +201,28 @@ fn extract_pass(
     })
 }
 
-/// Ensures every directory component in `components` exists beneath `root`,
-/// opening each component strictly via `openat2(RESOLVE_BENEATH |
-/// RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` and enforcing mode `0o700` on
-/// newly created directories.
+/// Opens the directory `components` beneath `root`, and creates every part of it that does not
+/// exist yet for the current user only.
 fn ensure_dir_chain_confined(
     root: &ConfinedRoot,
     components: &[String],
     rollback: &mut RollbackLog,
-) -> Result<OwnedFd, FsSafeError> {
-    let mut current: Option<OwnedFd> = None;
+) -> Result<DirHandle, FsSafeError> {
+    let mut current: Option<DirHandle> = None;
     let mut prefix = Vec::with_capacity(components.len());
 
     for comp in components {
         prefix.push(comp.clone());
         let label = prefix.join("/");
-        let parent_ref = current.as_ref().map_or_else(|| root.root_fd(), AsFd::as_fd);
-
-        let opened = match open_component_confined(
-            parent_ref,
-            comp,
-            libc::O_RDONLY | libc::O_DIRECTORY,
-            0,
-            &label,
-            root.strategy(),
-        ) {
-            Ok(fd) => fd,
+        let parent = current.as_ref().unwrap_or(root.directory());
+        let opened = match parent.open_dir(comp, &label) {
             Err(FsSafeError::NotFound { .. }) => {
-                mkdir_component_confined(parent_ref, comp, 0o700, &label)?;
+                let created = parent.create_dir(comp, &label)?;
                 rollback.record_dir(prefix.clone());
-                let fd = open_component_confined(
-                    parent_ref,
-                    comp,
-                    libc::O_RDONLY | libc::O_DIRECTORY,
-                    0,
-                    &label,
-                    root.strategy(),
-                )?;
-                fchmod_fd(fd.as_fd(), 0o700, &label)?;
-                fd
+                created
             }
-            Err(err) => return Err(err),
+            opened => opened?,
         };
-
-        let stat = fstat_fd(opened.as_fd(), &label)?;
-        if stat.kind != EntryKind::Directory {
-            return Err(FsSafeError::NotADirectory { path: label });
-        }
         current = Some(opened);
     }
 
@@ -325,31 +252,24 @@ impl RollbackLog {
             let Some((leaf, parents)) = components.split_last() else {
                 continue;
             };
-            let mut current: Option<OwnedFd> = None;
-            let mut ok = true;
+            let mut current: Option<DirHandle> = None;
+            let mut reached = true;
             for comp in parents {
-                let parent_ref = current.as_ref().map_or_else(|| root.root_fd(), AsFd::as_fd);
-                if let Ok(fd) = open_component_confined(
-                    parent_ref,
-                    comp,
-                    libc::O_RDONLY | libc::O_DIRECTORY,
-                    0,
-                    comp,
-                    root.strategy(),
-                ) {
-                    current = Some(fd);
+                let parent = current.as_ref().unwrap_or(root.directory());
+                if let Ok(opened) = parent.open_dir(comp, comp) {
+                    current = Some(opened);
                 } else {
-                    ok = false;
+                    reached = false;
                     break;
                 }
             }
-            if ok {
-                let parent_ref = current.as_ref().map_or_else(|| root.root_fd(), AsFd::as_fd);
+            if reached {
+                let parent = current.as_ref().unwrap_or(root.directory());
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort rollback; remaining entries are still undone and the caller returns the extraction error"
                 )]
-                let _ = unlink_component_confined(parent_ref, leaf, *is_dir);
+                let _ = parent.remove(leaf, *is_dir);
             }
         }
     }

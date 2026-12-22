@@ -1,0 +1,45 @@
+(version 1)
+(deny default)
+; Allowed unless denied by name.
+(deny file-map-executable process-info* nvram* iokit-get-properties distributed-notification-post)
+(if (defined? 'file-link) (deny file-link))
+(if (defined? 'file-clone) (deny file-clone))
+
+; Names and attributes of files, but not their content. The loader ends a program that cannot
+; open the root folder.
+(allow file-read-metadata (subpath "/"))
+(if (defined? 'file-test-existence) (allow file-test-existence (subpath "/")))
+(allow file-read-data (literal "/"))
+; The descriptors that the process already has.
+(allow file-read-data file-write-data (subpath "/dev/fd"))
+
+; getpwuid. Without com.apple.bsd.dirhelper, confstr does not name the temporary folder of the
+; user, which is hidden, and mktemp uses TMPDIR.
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+
+; Facts about the hardware and the system. No names about processes.
+(allow sysctl-read
+  (sysctl-name-prefix "hw.")
+  (sysctl-name-prefix "machdep.cpu.")
+  (sysctl-name "kern.argmax")
+  (sysctl-name "kern.boottime")
+  (sysctl-name "kern.hostname")
+  (sysctl-name "kern.hv_vmm_present")
+  (sysctl-name "kern.maxfiles")
+  (sysctl-name "kern.maxfilesperproc")
+  (sysctl-name "kern.maxproc")
+  (sysctl-name "kern.maxprocperuid")
+  (sysctl-name "kern.ngroups")
+  (sysctl-name "kern.osproductversion")
+  (sysctl-name "kern.osrelease")
+  (sysctl-name "kern.ostype")
+  (sysctl-name "kern.osvariant_status")
+  (sysctl-name "kern.osversion")
+  (sysctl-name "kern.secure_kernel")
+  (sysctl-name "kern.usrstack64")
+  (sysctl-name "kern.version")
+  (sysctl-name "sysctl.proc_cputype")
+  (sysctl-name "sysctl.proc_translated")
+  (sysctl-name "vm.loadavg"))
+; Java asks with a buffer, which counts as writing.
+(allow sysctl-write (sysctl-name "kern.grade_cputype"))

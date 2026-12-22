@@ -1,0 +1,26 @@
+; The loader, the system libraries and the data they read.
+(allow file-read* file-map-executable
+  (subpath "/Library/Apple/System/Library/Frameworks")
+  (subpath "/Library/Apple/System/Library/PrivateFrameworks")
+  (subpath "/Library/Apple/usr")
+  (subpath "/System/Cryptexes/App")
+  (subpath "/System/Cryptexes/OS")
+  (subpath "/System/Library/Extensions")
+  (subpath "/System/Library/Frameworks")
+  (subpath "/System/Library/PrivateFrameworks")
+  (subpath "/System/Library/SubFrameworks")
+  (subpath "/System/Volumes/Preboot/Cryptexes/App/System")
+  (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+  (subpath "/System/iOSSupport/System/Library/Frameworks")
+  (subpath "/System/iOSSupport/System/Library/PrivateFrameworks")
+  (subpath "/System/iOSSupport/System/Library/SubFrameworks")
+  (subpath "/private/var/db/dyld")
+  (subpath "/usr/lib"))
+; x86_64 programs that Rosetta translated.
+(allow file-read* file-map-executable (subpath "/private/var/db/oah"))
+(allow file-read*
+  (literal "/System/Library/CoreServices/.SystemVersionPlatform.plist")
+  (literal "/System/Library/CoreServices/SystemVersion.plist")
+  (subpath "/System/Library/CoreServices/SystemVersion.bundle")
+  (subpath "/usr/share/icu")
+  (subpath "/usr/share/locale"))

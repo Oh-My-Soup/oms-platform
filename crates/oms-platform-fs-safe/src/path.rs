@@ -1,6 +1,12 @@
 use std::collections::HashMap;
 
-use crate::error::FsSafeError;
+use crate::{
+    error::FsSafeError,
+    names::{
+        has_windows_special_character, is_git_dir_name, is_portable_name, is_windows_device_name,
+        name_key,
+    },
+};
 
 /// Maximum UTF-8 byte length of any single path component.
 pub const MAX_COMPONENT_BYTES: usize = 255;
@@ -28,9 +34,10 @@ pub const RESERVED_METADATA_PREFIX: &str = ".oms-";
 /// - Leading or trailing `/` and consecutive `//`
 /// - Backslashes (`\`) and UNC/drive prefixes (`C:`, `C:foo`, etc.)
 /// - Current-directory (`.`) and parent-directory (`..`) components
-/// - Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
-///   `LPT1`..`LPT9`, with or without extensions)
+/// - Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
+///   `COM1`..`COM9`, `LPT1`..`LPT9`, with or without extensions)
 /// - Components ending in trailing space or trailing dot (cross-platform hazard)
+/// - On Windows: components with `:`, which starts a data stream name, or `< > " | ? *`
 /// - Components longer than [`MAX_COMPONENT_BYTES`], depth > [`MAX_PATH_DEPTH`],
 ///   or total byte length > [`MAX_PATH_BYTES`]
 pub fn validate_relative_path(rel: &str) -> Result<Vec<String>, FsSafeError> {
@@ -118,10 +125,16 @@ pub fn validate_relative_path(rel: &str) -> Result<Vec<String>, FsSafeError> {
                 reason: format!("component '{segment}' must not end with a trailing space or dot"),
             });
         }
-        if is_windows_reserved_device_name(segment) {
+        if is_windows_device_name(segment) {
             return Err(FsSafeError::InvalidPath {
                 path: rel.to_owned(),
                 reason: format!("component '{segment}' is a reserved device name"),
+            });
+        }
+        if cfg!(windows) && has_windows_special_character(segment) {
+            return Err(FsSafeError::InvalidPath {
+                path: rel.to_owned(),
+                reason: format!("component '{segment}' has a character that Windows reserves"),
             });
         }
         components.push(segment.to_owned());
@@ -137,26 +150,34 @@ pub fn validate_relative_path(rel: &str) -> Result<Vec<String>, FsSafeError> {
     Ok(components)
 }
 
-/// Returns `true` if `component` matches any entry in [`RESERVED_METADATA_NAMES`]
-/// or starts with [`RESERVED_METADATA_PREFIX`] (case-insensitively).
-///
-/// This is the same rule as `is_builtin_reserved_name` in `oms-store-kernel`, so an
-/// archive is accepted or refused no matter which kind of store it comes from.
-#[must_use]
-pub fn is_reserved_metadata_component(component: &str) -> bool {
-    RESERVED_METADATA_NAMES
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(component))
-        || component
-            .as_bytes()
-            .get(..RESERVED_METADATA_PREFIX.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(RESERVED_METADATA_PREFIX.as_bytes()))
+/// Like [`validate_relative_path`], and every component must be a name that means the same file on
+/// every system, so an archive is accepted or refused no matter where it is unpacked.
+pub(crate) fn validate_archive_path(rel: &str) -> Result<Vec<String>, FsSafeError> {
+    let components = validate_relative_path(rel)?;
+    if let Some(name) = components.iter().find(|name| !is_portable_name(name)) {
+        return Err(FsSafeError::InvalidPath {
+            path: rel.to_owned(),
+            reason: format!("component '{name}' is not a valid file name on every system"),
+        });
+    }
+    Ok(components)
 }
 
-/// Computes the normalized case-folded lookup key for a validated component list.
+/// Returns `true` if `component` matches any entry in [`RESERVED_METADATA_NAMES`]
+/// or starts with [`RESERVED_METADATA_PREFIX`], in any spelling that some file system accepts.
 ///
-/// Uses Unicode lowercase folding (`str::to_lowercase`) per component joined by `/`,
-/// suitable for deterministic cross-platform collision detection in archive manifests.
+/// Refuses every name that `is_builtin_reserved_name` in `oms-store-kernel` refuses. That one
+/// compares ASCII letters only.
+#[must_use]
+pub fn is_reserved_metadata_component(component: &str) -> bool {
+    let key = name_key(component);
+    RESERVED_METADATA_NAMES.contains(&key.as_str())
+        || key.starts_with(RESERVED_METADATA_PREFIX)
+        || is_git_dir_name(component)
+}
+
+/// Computes the lookup key of a validated component list: the [`name_key`] of every component,
+/// joined by `/`, for collision detection in archive manifests.
 #[must_use]
 pub fn normalize_case_fold_key(components: &[String]) -> String {
     let mut out = String::new();
@@ -164,7 +185,7 @@ pub fn normalize_case_fold_key(components: &[String]) -> String {
         if idx > 0 {
             out.push('/');
         }
-        out.push_str(&comp.to_lowercase());
+        out.push_str(&name_key(comp));
     }
     out
 }
@@ -196,11 +217,11 @@ impl CaseCollisionTracker {
         Self::default()
     }
 
-    /// Validates `rel` via [`validate_relative_path`] and registers it as a unique
-    /// file path, rejecting exact duplicates, case-folded collisions (including on
+    /// Validates `rel` like [`validate_relative_path`], also requires
+    /// [portable names](crate::names::is_portable_name), and registers it as a unique file path, rejecting exact duplicates, case-folded collisions (including on
     /// parent directory components), and file/directory prefix conflicts.
     pub fn insert_path(&mut self, rel: &str) -> Result<Vec<String>, FsSafeError> {
-        let components = validate_relative_path(rel)?;
+        let components = validate_archive_path(rel)?;
         self.insert_file(&components)?;
         Ok(components)
     }
@@ -329,34 +350,4 @@ impl CaseCollisionTracker {
 
 fn has_windows_drive_prefix(rel: &str) -> bool {
     matches!(rel.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
-}
-
-fn is_windows_reserved_device_name(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or(component);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
 }
