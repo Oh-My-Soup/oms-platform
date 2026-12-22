@@ -1,10 +1,4 @@
-//! Extraction limits and the gzip stream that enforces the decompression ceiling.
-
-use std::io::{self, Read};
-
-use flate2::read::GzDecoder;
-
-use crate::error::FsSafeError;
+//! What an archive may contain and how large it may get.
 
 /// Resource and policy limits enforced by
 /// [`extract_tar_gz_confined`](crate::extract_tar_gz_confined).
@@ -58,57 +52,3 @@ impl ExtractLimits {
 
 /// Alias for [`ExtractLimits`] used by zero-write archive inspection helpers.
 pub type ArchiveLimits = ExtractLimits;
-
-/// Streaming wrapper around `Take<GzDecoder<R>>` that enforces a hard cap on
-/// decompressed stream bytes and flags when a bomb attempts to exceed the cap.
-pub(super) struct BoundedGzipStream<R: Read> {
-    inner: io::Take<GzDecoder<R>>,
-    max_stream_bytes: u64,
-    bytes_read: u64,
-}
-
-impl<R: Read> BoundedGzipStream<R> {
-    pub(super) fn new(reader: R, max_stream_bytes: u64) -> Self {
-        // Allow reading up to `max_stream_bytes + 1` via `Take` so we can
-        // distinguish an exact-size stream from an overflow bomb cleanly.
-        let take_limit = max_stream_bytes.saturating_add(1);
-        Self {
-            inner: GzDecoder::new(reader).take(take_limit),
-            max_stream_bytes,
-            bytes_read: 0,
-        }
-    }
-}
-
-impl<R: Read> Read for BoundedGzipStream<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.bytes_read = self.bytes_read.saturating_add(n as u64);
-        if self.bytes_read > self.max_stream_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                format!(
-                    "decompressed gzip stream exceeded hard ceiling of {} bytes",
-                    self.max_stream_bytes
-                ),
-            ));
-        }
-        Ok(n)
-    }
-}
-
-/// Turns the read error of a [`BoundedGzipStream`] that hit its ceiling into a limit error.
-pub(super) fn remap_stream_bomb(err: FsSafeError, max_stream_bytes: u64) -> FsSafeError {
-    match err {
-        FsSafeError::InvalidArchive { ref reason }
-            if reason.contains("decompressed gzip stream exceeded hard ceiling") =>
-        {
-            FsSafeError::ArchiveLimitExceeded {
-                limit: "max_decompressed_stream_bytes",
-                max: max_stream_bytes,
-                observed: max_stream_bytes.saturating_add(1),
-            }
-        }
-        other => other,
-    }
-}

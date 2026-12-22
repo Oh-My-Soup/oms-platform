@@ -942,15 +942,15 @@ fn linux_kernel_openat2_is_active_and_enforces_exdev_and_eloop() {
 
     let root = ConfinedRoot::open(&ws).unwrap();
     // Valid file succeeds directly through SYS_openat2 (proves not ENOSYS).
-    assert!(raw_openat2_probe(root.directory().as_fd(), "ok.txt").is_ok());
+    assert!(raw_openat2_probe(root.as_dir().as_fd(), "ok.txt").is_ok());
     // Parent escape blocked directly by RESOLVE_BENEATH with EXDEV.
     assert_eq!(
-        raw_openat2_probe(root.directory().as_fd(), "../outside.txt").unwrap_err(),
+        raw_openat2_probe(root.as_dir().as_fd(), "../outside.txt").unwrap_err(),
         libc::EXDEV
     );
     // Symlink blocked directly by RESOLVE_NO_SYMLINKS with ELOOP.
     assert_eq!(
-        raw_openat2_probe(root.directory().as_fd(), "sym").unwrap_err(),
+        raw_openat2_probe(root.as_dir().as_fd(), "sym").unwrap_err(),
         libc::ELOOP
     );
 }

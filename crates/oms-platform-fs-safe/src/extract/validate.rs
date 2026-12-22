@@ -2,11 +2,13 @@
 
 use std::io::{self, Read};
 
-use super::limits::{ArchiveLimits, BoundedGzipStream, ExtractLimits, remap_stream_bomb};
+use super::limits::{ArchiveLimits, ExtractLimits};
 use crate::{
-    error::FsSafeError,
+    collisions::CaseCollisionTracker,
+    error::{FsSafeError, check_limit},
+    gzip_stream::BoundedGzipStream,
     names::name_key,
-    path::{CaseCollisionTracker, is_reserved_metadata_component, validate_archive_path},
+    path::{is_reserved_metadata_component, validate_archive_path},
     tar_archive::{StrictTarReader, TarEntryHeader, TarEntryKind},
 };
 
@@ -81,8 +83,7 @@ pub(super) fn validate_archive_pass<R: Read>(
     reader: R,
     limits: &ExtractLimits,
 ) -> Result<Vec<ValidatedEntry>, FsSafeError> {
-    let max_stream_bytes = limits.max_decompressed_stream_bytes();
-    let stream = BoundedGzipStream::new(reader, max_stream_bytes);
+    let stream = BoundedGzipStream::new(reader, limits.max_decompressed_stream_bytes());
     let mut reader = StrictTarReader::new(stream, limits.max_path_bytes);
 
     let mut tracker = CaseCollisionTracker::new();
@@ -95,73 +96,30 @@ pub(super) fn validate_archive_pass<R: Read>(
         .map(|name| name_key(name))
         .collect();
 
-    loop {
-        let header = match reader.next_header() {
-            Ok(Some(next)) => next,
-            Ok(None) => break,
-            Err(err) => return Err(remap_stream_bomb(err, max_stream_bytes)),
-        };
-
-        let next_count = entries.len().saturating_add(1);
-        if next_count > limits.max_entries {
-            return Err(FsSafeError::ArchiveLimitExceeded {
-                limit: "max_entries",
-                max: limits.max_entries as u64,
-                observed: next_count as u64,
-            });
-        }
-
+    while let Some(header) = reader.next_header()? {
+        check_limit(
+            "max_entries",
+            limits.max_entries as u64,
+            (entries.len() as u64).saturating_add(1),
+        )?;
         let validated = validate_entry_header(header, limits, &extra_reserved_keys, &mut tracker)?;
-
         if validated.kind == TarEntryKind::File {
-            if validated.size > limits.max_file_bytes {
-                return Err(FsSafeError::ArchiveLimitExceeded {
-                    limit: "max_file_bytes",
-                    max: limits.max_file_bytes,
-                    observed: validated.size,
-                });
-            }
-            let next_total = total_payload_bytes.checked_add(validated.size).ok_or(
-                FsSafeError::ArchiveLimitExceeded {
-                    limit: "max_total_bytes",
-                    max: limits.max_total_bytes,
-                    observed: u64::MAX,
-                },
+            check_limit("max_file_bytes", limits.max_file_bytes, validated.size)?;
+            // A sum that saturates is above every limit that a stream can reach.
+            total_payload_bytes = total_payload_bytes.saturating_add(validated.size);
+            check_limit(
+                "max_total_bytes",
+                limits.max_total_bytes,
+                total_payload_bytes,
             )?;
-            if next_total > limits.max_total_bytes {
-                return Err(FsSafeError::ArchiveLimitExceeded {
-                    limit: "max_total_bytes",
-                    max: limits.max_total_bytes,
-                    observed: next_total,
-                });
-            }
-            total_payload_bytes = next_total;
-
-            // Stream-verify the payload without retaining it in memory.
-            let mut streamed: u64 = 0;
-            reader
-                .copy_current_payload(validated.size, |chunk| {
-                    streamed = streamed.saturating_add(chunk.len() as u64);
-                    if streamed > limits.max_file_bytes {
-                        return Err(FsSafeError::ArchiveLimitExceeded {
-                            limit: "max_file_bytes",
-                            max: limits.max_file_bytes,
-                            observed: streamed,
-                        });
-                    }
-                    Ok(())
-                })
-                .map_err(|err| remap_stream_bomb(err, max_stream_bytes))?;
+            // The payload must be there, but is not kept in memory.
+            reader.copy_current_payload(validated.size, |_| Ok(()))?;
         }
-
         entries.push(validated);
     }
 
     // Drain EOF blocks + verify gzip CRC32 trailer and catch trailing zero-bombs.
-    reader
-        .drain_to_eof()
-        .map_err(|err| remap_stream_bomb(err, max_stream_bytes))?;
-
+    reader.drain_to_eof()?;
     Ok(entries)
 }
 
@@ -182,31 +140,27 @@ fn validate_entry_header(
         TarEntryKind::File => &header.raw_path,
     };
 
-    if normalized_raw.len() > limits.max_path_bytes {
-        return Err(FsSafeError::ArchiveLimitExceeded {
-            limit: "max_path_bytes",
-            max: limits.max_path_bytes as u64,
-            observed: normalized_raw.len() as u64,
-        });
-    }
-
+    check_limit(
+        "max_path_bytes",
+        limits.max_path_bytes as u64,
+        normalized_raw.len() as u64,
+    )?;
     let components = validate_archive_path(normalized_raw)?;
-    if components.len() > limits.max_path_depth {
-        return Err(FsSafeError::ArchiveLimitExceeded {
-            limit: "max_path_depth",
-            max: limits.max_path_depth as u64,
-            observed: components.len() as u64,
-        });
-    }
+    check_limit(
+        "max_path_depth",
+        limits.max_path_depth as u64,
+        components.len() as u64,
+    )?;
 
-    for comp in &components {
-        if is_reserved_metadata_component(comp)
-            || (!extra_reserved_keys.is_empty() && extra_reserved_keys.contains(&name_key(comp)))
-        {
-            return Err(FsSafeError::ReservedMetadataPath {
-                path: components.join("/"),
-            });
-        }
+    let canonical_path = components.join("/");
+    let is_reserved = |name: &String| {
+        is_reserved_metadata_component(name)
+            || (!extra_reserved_keys.is_empty() && extra_reserved_keys.contains(&name_key(name)))
+    };
+    if components.iter().any(is_reserved) {
+        return Err(FsSafeError::ReservedMetadataPath {
+            path: canonical_path,
+        });
     }
 
     match header.kind {
@@ -214,7 +168,6 @@ fn validate_entry_header(
         TarEntryKind::Directory => tracker.insert_dir(&components)?,
     }
 
-    let canonical_path = components.join("/");
     Ok(ValidatedEntry {
         raw_path: header.raw_path,
         components,

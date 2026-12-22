@@ -14,8 +14,10 @@
 
 #![deny(unsafe_code)]
 
+mod collisions;
 mod error;
 mod extract;
+mod gzip_stream;
 mod handle;
 pub mod names;
 mod path;
@@ -26,15 +28,15 @@ mod workspace_root;
 #[cfg(test)]
 mod tests;
 
+pub use collisions::{CaseCollisionTracker, normalize_case_fold_key};
 pub use error::FsSafeError;
 pub use extract::{
     ArchiveLimits, ExtractLimits, ExtractReport, TarEntryMeta, extract_tar_gz_confined,
     inspect_tar_gz_entries_bounded,
 };
 pub use path::{
-    CaseCollisionTracker, MAX_COMPONENT_BYTES, MAX_PATH_BYTES, MAX_PATH_DEPTH,
-    RESERVED_METADATA_NAMES, RESERVED_METADATA_PREFIX, is_reserved_metadata_component,
-    normalize_case_fold_key, validate_relative_path,
+    MAX_COMPONENT_BYTES, MAX_PATH_BYTES, MAX_PATH_DEPTH, RESERVED_METADATA_NAMES,
+    RESERVED_METADATA_PREFIX, is_reserved_metadata_component, validate_relative_path,
 };
 pub use root::{BoundedDirListing, BoundedRead, ConfinedRoot, DirEntryInfo, EntryKind};
 pub use workspace_root::{

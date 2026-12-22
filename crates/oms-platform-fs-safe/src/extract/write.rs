@@ -1,15 +1,16 @@
 //! Pass 2: extraction of a validated archive below an open root, with rollback on failure.
 
-use std::{io::Write, path::Path};
+use std::{fs::File, io::Write, path::Path};
 
 use super::{
-    limits::{BoundedGzipStream, ExtractLimits, remap_stream_bomb},
+    limits::ExtractLimits,
     validate::{ValidatedEntry, validate_archive_pass},
 };
 use crate::{
     error::FsSafeError,
+    gzip_stream::BoundedGzipStream,
     handle::DirHandle,
-    root::ConfinedRoot,
+    root::{ConfinedDir, ConfinedRoot},
     tar_archive::{StrictTarReader, TarEntryKind},
 };
 
@@ -121,19 +122,12 @@ fn extract_pass(
     validated: &[ValidatedEntry],
     rollback: &mut RollbackLog,
 ) -> Result<ExtractReport, FsSafeError> {
-    let max_stream_bytes = limits.max_decompressed_stream_bytes();
-    let stream = BoundedGzipStream::new(tar_gz_bytes, max_stream_bytes);
+    let stream = BoundedGzipStream::new(tar_gz_bytes, limits.max_decompressed_stream_bytes());
     let mut reader = StrictTarReader::new(stream, limits.max_path_bytes);
-
-    let mut files_extracted = 0usize;
-    let mut dirs_extracted = 0usize;
-    let mut total_bytes_extracted = 0u64;
-    let mut paths = Vec::with_capacity(validated.len());
 
     for expected in validated {
         let header = reader
-            .next_header()
-            .map_err(|err| remap_stream_bomb(err, max_stream_bytes))?
+            .next_header()?
             .ok_or_else(|| FsSafeError::InvalidArchive {
                 reason: "archive stream ended prematurely during extraction pass".to_owned(),
             })?;
@@ -143,93 +137,82 @@ fn extract_pass(
                     .to_owned(),
             });
         }
-
         match expected.kind {
             TarEntryKind::Directory => {
-                let _dir = ensure_dir_chain_confined(root, &expected.components, rollback)?;
-                dirs_extracted += 1;
+                open_or_create_dirs(root, &expected.components, rollback)?;
             }
             TarEntryKind::File => {
-                let (leaf, parents) =
-                    expected
-                        .components
-                        .split_last()
-                        .ok_or_else(|| FsSafeError::InvalidPath {
-                            path: expected.canonical_path.clone(),
-                            reason: "path components must not be empty".to_owned(),
-                        })?;
-                let parent = if parents.is_empty() {
-                    None
-                } else {
-                    Some(ensure_dir_chain_confined(root, parents, rollback)?)
-                };
-                let executable = limits.allow_executable_files && (expected.mode & 0o111) != 0;
-                let mut file = parent.as_ref().unwrap_or(root.directory()).create_file(
-                    leaf,
-                    executable,
-                    &expected.canonical_path,
-                )?;
-                rollback.record_file(expected.components.clone());
-
-                reader
-                    .copy_current_payload(expected.size, |chunk| {
-                        file.write_all(chunk).map_err(|source| FsSafeError::Io {
-                            context: format!("write '{}'", expected.canonical_path),
-                            source,
-                        })
+                let mut file = create_file(root, expected, limits, rollback)?;
+                reader.copy_current_payload(expected.size, |chunk| {
+                    file.write_all(chunk).map_err(|source| FsSafeError::Io {
+                        context: format!("write '{}'", expected.canonical_path),
+                        source,
                     })
-                    .map_err(|err| remap_stream_bomb(err, max_stream_bytes))?;
-
-                files_extracted += 1;
-                total_bytes_extracted = total_bytes_extracted.saturating_add(expected.size);
+                })?;
             }
         }
-
-        paths.push(expected.canonical_path.clone());
     }
+    reader.drain_to_eof()?;
 
-    reader
-        .drain_to_eof()
-        .map_err(|err| remap_stream_bomb(err, max_stream_bytes))?;
-
+    let count = |kind| validated.iter().filter(|entry| entry.kind == kind).count();
     Ok(ExtractReport {
-        entries_extracted: files_extracted + dirs_extracted,
-        files_extracted,
-        dirs_extracted,
-        total_bytes_extracted,
-        paths,
+        entries_extracted: validated.len(),
+        files_extracted: count(TarEntryKind::File),
+        dirs_extracted: count(TarEntryKind::Directory),
+        // The first pass checked that the sum is within the limit.
+        total_bytes_extracted: validated.iter().map(|entry| entry.size).sum(),
+        paths: validated
+            .iter()
+            .map(|entry| entry.canonical_path.clone())
+            .collect(),
     })
+}
+
+/// Creates the file `entry` with its parent directories, and records everything new.
+fn create_file(
+    root: &ConfinedRoot,
+    entry: &ValidatedEntry,
+    limits: &ExtractLimits,
+    rollback: &mut RollbackLog,
+) -> Result<File, FsSafeError> {
+    let (leaf, parents) =
+        entry
+            .components
+            .split_last()
+            .ok_or_else(|| FsSafeError::InvalidPath {
+                path: entry.canonical_path.clone(),
+                reason: "path components must not be empty".to_owned(),
+            })?;
+    let parent = open_or_create_dirs(root, parents, rollback)?;
+    let executable = limits.allow_executable_files && (entry.mode & 0o111) != 0;
+    let file = parent.create_file(leaf, executable, &entry.canonical_path)?;
+    rollback.record_file(entry.components.clone());
+    Ok(file)
 }
 
 /// Opens the directory `components` beneath `root`, and creates every part of it that does not
 /// exist yet for the current user only.
-fn ensure_dir_chain_confined(
-    root: &ConfinedRoot,
+fn open_or_create_dirs<'root>(
+    root: &'root ConfinedRoot,
     components: &[String],
     rollback: &mut RollbackLog,
-) -> Result<DirHandle, FsSafeError> {
-    let mut current: Option<DirHandle> = None;
+) -> Result<ConfinedDir<'root>, FsSafeError> {
+    let mut current = root.as_dir();
     let mut prefix = Vec::with_capacity(components.len());
-
-    for comp in components {
-        prefix.push(comp.clone());
+    for component in components {
+        prefix.push(component.clone());
         let label = prefix.join("/");
-        let parent = current.as_ref().unwrap_or(root.directory());
-        let opened = match parent.open_dir(comp, &label) {
+        let next = match current.open_dir(component, &label) {
             Err(FsSafeError::NotFound { .. }) => {
-                let created = parent.create_dir(comp, &label)?;
+                let created = current.create_dir(component, &label)?;
                 rollback.record_dir(prefix.clone());
                 created
             }
             opened => opened?,
         };
-        current = Some(opened);
+        current = ConfinedDir::Below(next);
     }
-
-    current.ok_or_else(|| FsSafeError::InvalidPath {
-        path: String::new(),
-        reason: "path components must not be empty".to_owned(),
-    })
+    Ok(current)
 }
 
 #[derive(Default)]
@@ -252,19 +235,10 @@ impl RollbackLog {
             let Some((leaf, parents)) = components.split_last() else {
                 continue;
             };
-            let mut current: Option<DirHandle> = None;
-            let mut reached = true;
-            for comp in parents {
-                let parent = current.as_ref().unwrap_or(root.directory());
-                if let Ok(opened) = parent.open_dir(comp, comp) {
-                    current = Some(opened);
-                } else {
-                    reached = false;
-                    break;
-                }
-            }
-            if reached {
-                let parent = current.as_ref().unwrap_or(root.directory());
+            let parent = parents.iter().try_fold(root.as_dir(), |parent, name| {
+                parent.open_dir(name, name).map(ConfinedDir::Below)
+            });
+            if let Ok(parent) = parent {
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort rollback; remaining entries are still undone and the caller returns the extraction error"

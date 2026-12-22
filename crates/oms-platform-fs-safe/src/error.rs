@@ -1,3 +1,5 @@
+//! The error type of this crate.
+
 use std::{fmt, io};
 
 /// Error returned by confined filesystem and archive-extraction operations.
@@ -144,4 +146,16 @@ impl std::error::Error for FsSafeError {
             _ => None,
         }
     }
+}
+
+/// Fails if `observed` is more than the maximum `max` of the limit `limit`.
+pub(crate) fn check_limit(limit: &'static str, max: u64, observed: u64) -> Result<(), FsSafeError> {
+    if observed > max {
+        return Err(FsSafeError::ArchiveLimitExceeded {
+            limit,
+            max,
+            observed,
+        });
+    }
+    Ok(())
 }
