@@ -1,3 +1,5 @@
+//! What a confined program may do, and how its streams are connected.
+
 use std::{path::PathBuf, process::Stdio};
 
 use serde::{Deserialize, Serialize};

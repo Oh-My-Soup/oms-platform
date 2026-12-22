@@ -656,9 +656,12 @@ fn classify_stat(st: &libc::stat) -> StatInfo {
         libc::S_IFSOCK => (EntryKind::Other, "socket"),
         _ => (EntryKind::Other, "special"),
     };
-    #[allow(
-        clippy::useless_conversion,
-        reason = "libc::mode_t is u16 on macOS and u32 on Linux"
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            clippy::useless_conversion,
+            reason = "libc::mode_t is u32 on Linux, but u16 on macOS"
+        )
     )]
     let unix_mode = Some(u32::from(st.st_mode));
     StatInfo {

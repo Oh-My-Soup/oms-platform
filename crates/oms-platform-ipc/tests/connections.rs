@@ -1,7 +1,5 @@
 //! Connections between a listener and clients of the same user.
 
-#![allow(clippy::unwrap_used, reason = "test code")]
-
 use std::{fs, io::ErrorKind, time::Duration};
 
 use oms_platform_ipc::{LocalListener, LocalStream};

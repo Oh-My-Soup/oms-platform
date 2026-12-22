@@ -6,7 +6,7 @@ Shared crates for [OMS](https://github.com/Oh-My-Soup/oms-next) on Linux, macOS 
 
 | Crate | What it does | Used by |
 | --- | --- | --- |
-| `oms-platform-fs-safe` | Reads files and lists directories below one open root directory, extracts `.tar.gz` archives into one, and checks that a path stays inside a workspace | `oms-store`, `oms-runtime` and `oms-security-runtime` in [oms-engine](https://github.com/Oh-My-Soup/oms-engine), `oms-tool-board`, `oms-tool-lsp`, `oms-tool-dap`, and the tests in [oms-tool-files](https://github.com/Oh-My-Soup/oms-tool-files) |
+| `oms-platform-fs-safe` | Reads, writes, renames and removes files and lists directories below one open root directory, extracts `.tar.gz` archives into one, and checks that a path stays inside a workspace | `oms-store`, `oms-runtime` and `oms-security-runtime` in [oms-engine](https://github.com/Oh-My-Soup/oms-engine), `oms-tool-board`, `oms-tool-lsp`, `oms-tool-dap`, and the tests in [oms-tool-files](https://github.com/Oh-My-Soup/oms-tool-files) |
 | `oms-confinement` | Runs a program in the sandbox of the operating system, or only with a clean environment, captures its output up to a limit, and stops everything it started | `oms-runtime` and `oms-store` in `oms-engine`, and the tool repos |
 | `oms-platform-user` | Finds the folders of the current user, creates private files and directories, replaces files in one step, and waits for the signal that ends a program | `oms-next`, the crates in `oms-engine` that store data, and `oms-platform-ipc` |
 | `oms-platform-ipc` | Connects programs of the same user through a Unix socket or a Windows named pipe | `oms-daemon` in `oms-engine` |

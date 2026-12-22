@@ -1,3 +1,5 @@
+//! The error type of this crate.
+
 use std::{fmt, io, path::PathBuf};
 
 /// Errors returned by `oms-confinement`.

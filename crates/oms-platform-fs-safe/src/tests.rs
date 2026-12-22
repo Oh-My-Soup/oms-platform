@@ -1,3 +1,5 @@
+//! Tests of the public functions, with hostile paths, links and archives.
+
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::let_underscore_must_use,

@@ -31,8 +31,8 @@
 //! - **Resource limits (`setrlimit`)**: `RLIMIT_CORE = 0`, `RLIMIT_FSIZE`, `RLIMIT_AS`,
 //!   `RLIMIT_NOFILE`, and optional `RLIMIT_CPU` / `RLIMIT_NPROC`.
 //! - **Descriptor & environment hygiene**: `env_clear()` + explicit allowlist, working directory
-//!   reset to `/` by default, and `close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` (with fallback)
-//!   so no parent FD > 2 leaks across `execve`.
+//!   reset to `/` by default, and `close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` so no parent
+//!   FD > 2 leaks across `execve`.
 //! - **Process-tree lifecycle**: `setpgid(0, 0)` + `PR_SET_PDEATHSIG(SIGKILL)` + whole-group
 //!   `SIGKILL` cleanup via [`ConfinedChild::kill_tree`] and [`Drop`]. With
 //!   `allow_process_groups`, `setsid()` replaces `setpgid` and the cleanup covers the session.
