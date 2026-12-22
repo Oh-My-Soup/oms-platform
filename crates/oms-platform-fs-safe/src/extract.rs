@@ -36,7 +36,7 @@ pub struct ExtractLimits {
     /// Group and other permission bits are ALWAYS zero (`& 0o077 == 0`).
     pub allow_executable_files: bool,
     /// Additional host-reserved filenames to reject case-insensitively on top of
-    /// [`crate::RESERVED_METADATA_NAMES`].
+    /// the names matched by [`is_reserved_metadata_component`].
     pub extra_reserved_names: Vec<String>,
 }
 

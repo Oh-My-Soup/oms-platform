@@ -29,7 +29,7 @@ pub use extract::{
 };
 pub use path::{
     CaseCollisionTracker, MAX_COMPONENT_BYTES, MAX_PATH_BYTES, MAX_PATH_DEPTH,
-    RESERVED_METADATA_NAMES, is_reserved_metadata_component, normalize_case_fold_key,
-    validate_relative_path,
+    RESERVED_METADATA_NAMES, RESERVED_METADATA_PREFIX, is_reserved_metadata_component,
+    normalize_case_fold_key, validate_relative_path,
 };
 pub use root::{BoundedDirListing, BoundedRead, ConfinedRoot, DirEntryInfo, EntryKind};

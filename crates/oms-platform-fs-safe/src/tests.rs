@@ -603,6 +603,29 @@ fn extract_rejects_reserved_metadata_paths_before_leaving_artifacts() {
         extract_tar_gz_confined(&archive_git, &dest, ExtractLimits::default()).unwrap_err();
     assert!(matches!(err_git, FsSafeError::ReservedMetadataPath { .. }));
     assert_dir_is_empty(&dest);
+
+    for name in [".oms-other", ".OMS-Other/x", ".oms/x", "sub/.oms-"] {
+        let mut builder_oms = TarGzBuilder::default();
+        builder_oms.push_file(name, 0o644, b"reserved");
+        let archive_oms = builder_oms.finish_gz();
+
+        let err_oms =
+            extract_tar_gz_confined(&archive_oms, &dest, ExtractLimits::default()).unwrap_err();
+        assert!(
+            matches!(err_oms, FsSafeError::ReservedMetadataPath { .. }),
+            "{name}: {err_oms:?}"
+        );
+        assert_dir_is_empty(&dest);
+    }
+
+    // Names that only look similar are still accepted.
+    let mut builder_ok = TarGzBuilder::default();
+    builder_ok.push_file(".omsx", 0o644, b"ok");
+    builder_ok.push_file("oms-other", 0o644, b"ok");
+    let archive_ok = builder_ok.finish_gz();
+    extract_tar_gz_confined(&archive_ok, &dest, ExtractLimits::default()).unwrap();
+    assert!(dest.join(".omsx").is_file());
+    assert!(dest.join("oms-other").is_file());
 }
 
 #[test]

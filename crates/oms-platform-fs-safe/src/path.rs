@@ -12,22 +12,13 @@ pub const MAX_PATH_DEPTH: usize = 64;
 pub const MAX_PATH_BYTES: usize = 4096;
 
 /// Reserved host/store/VCS metadata component names rejected during archive
-/// extraction (matched case-insensitively).
-pub const RESERVED_METADATA_NAMES: &[&str] = &[
-    ".git",
-    ".oms-meta",
-    ".oms-meta.json",
-    ".oms-generation",
-    ".oms-generation.json",
-    ".oms-receipt",
-    ".oms-receipt.json",
-    ".oms-grants",
-    ".oms-grants.sqlite",
-    ".oms-lock",
-    ".oms-active",
-    ".oms-complete",
-    ".oms-staging",
-];
+/// extraction (matched case-insensitively). Names that start with
+/// [`RESERVED_METADATA_PREFIX`] are rejected too.
+pub const RESERVED_METADATA_NAMES: &[&str] = &[".git", ".oms"];
+
+/// Prefix of the reserved host metadata component names, such as `.oms-meta.json`
+/// (matched case-insensitively).
+pub const RESERVED_METADATA_PREFIX: &str = ".oms-";
 
 /// Strictly validates a relative path according to OMS lexical containment rules.
 ///
@@ -147,11 +138,19 @@ pub fn validate_relative_path(rel: &str) -> Result<Vec<String>, FsSafeError> {
 }
 
 /// Returns `true` if `component` matches any entry in [`RESERVED_METADATA_NAMES`]
-/// (case-insensitively).
+/// or starts with [`RESERVED_METADATA_PREFIX`] (case-insensitively).
+///
+/// This is the same rule as `is_builtin_reserved_name` in `oms-store-kernel`, so an
+/// archive is accepted or refused no matter which kind of store it comes from.
 #[must_use]
 pub fn is_reserved_metadata_component(component: &str) -> bool {
-    let lower = component.to_ascii_lowercase();
-    RESERVED_METADATA_NAMES.iter().any(|&name| name == lower)
+    RESERVED_METADATA_NAMES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(component))
+        || component
+            .as_bytes()
+            .get(..RESERVED_METADATA_PREFIX.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(RESERVED_METADATA_PREFIX.as_bytes()))
 }
 
 /// Computes the normalized case-folded lookup key for a validated component list.
