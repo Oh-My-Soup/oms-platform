@@ -231,11 +231,12 @@ impl<R: Read> StrictTarReader<R> {
     }
 
     fn read_gnu_name(&mut self, size: u64) -> Result<String, FsSafeError> {
-        // The size includes a NUL behind the name.
+        // The size includes a NUL behind the name, and the `/` at the end of a directory. The path
+        // without them is checked with its entry.
         check_limit(
             "max_path_bytes",
             self.max_path_bytes as u64,
-            size.saturating_sub(1),
+            size.saturating_sub(2),
         )?;
         let mut data = self.read_metadata(size)?;
         if data.last() == Some(&0) {

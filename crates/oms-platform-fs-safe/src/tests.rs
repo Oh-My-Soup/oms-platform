@@ -1282,6 +1282,40 @@ fn inspect_tar_gz_entries_bounded_yields_validated_metadata_without_disk_writes(
     ));
 }
 
+/// The name of a GNU header ends with a NUL, and that of a directory also has a `/`. Neither counts
+/// towards the length of the path.
+#[test]
+fn a_gnu_name_may_be_as_long_as_the_limit() {
+    let inspect = |path: &str, typeflag: u8, end: &str| {
+        let mut builder = TarGzBuilder::default();
+        builder.push_raw_entry(
+            "././@LongLink",
+            b'L',
+            0o644,
+            "",
+            format!("{path}{end}").as_bytes(),
+        );
+        builder.push_raw_entry("cut-off", typeflag, 0o755, "", &[]);
+        let limits = ExtractLimits {
+            max_path_bytes: 150,
+            ..ExtractLimits::default()
+        };
+        inspect_tar_gz_entries_bounded(builder.finish_gz().as_slice(), &limits)
+    };
+    for (typeflag, end) in [(b'0', "\0"), (b'5', "/\0")] {
+        let longest = "n".repeat(150);
+        let entries = inspect(&longest, typeflag, end).unwrap();
+        assert_eq!(entries[0].normalized_rel_path, longest);
+        assert!(matches!(
+            inspect(&"n".repeat(151), typeflag, end),
+            Err(FsSafeError::ArchiveLimitExceeded {
+                limit: "max_path_bytes",
+                ..
+            })
+        ));
+    }
+}
+
 #[test]
 fn inspect_tar_gz_entries_bounded_rejects_bombs_and_huge_pax_headers_before_oom() {
     let tight_limits = ArchiveLimits {
