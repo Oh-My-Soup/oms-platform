@@ -74,6 +74,7 @@ pub(super) mod arch {
         440, // process_madvise
         442, // mount_setattr
         448, // process_mrelease
+        467, // open_tree_attr
     ];
 
     pub(in crate::linux::seccomp) const SUBPROCESS_DENIED: &[u32] = &[
@@ -205,6 +206,7 @@ pub(super) mod arch {
         440, // process_madvise
         442, // mount_setattr
         448, // process_mrelease
+        467, // open_tree_attr
     ];
 
     pub(in crate::linux::seccomp) const SUBPROCESS_DENIED: &[u32] = &[
