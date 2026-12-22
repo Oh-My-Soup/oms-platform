@@ -339,27 +339,53 @@ pub(crate) fn error_from(status: u32) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        process,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+
     use windows_sys::Win32::{
-        Security::SECURITY_ATTRIBUTES, Storage::FileSystem::FILE_ALL_ACCESS,
-        System::Threading::CreateEventW,
+        Foundation::INVALID_HANDLE_VALUE,
+        Security::SECURITY_ATTRIBUTES,
+        Storage::FileSystem::{FILE_ALL_ACCESS, PIPE_ACCESS_DUPLEX},
+        System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE},
     };
 
     use super::*;
     use crate::private::OwnerOnlyDescriptor;
 
-    /// Reads back the rules of a new event. Unlike files, events have exact rules on Wine too.
+    /// Reads back the rules of a new named pipe. A pipe has the same rights as a file, and unlike
+    /// files it has exact rules on Wine too.
     fn security_with(descriptor: PSECURITY_DESCRIPTOR) -> ObjectSecurity {
+        static NEXT_PIPE: AtomicU32 = AtomicU32::new(0);
+        let name = to_wide(OsStr::new(&format!(
+            r"\\.\pipe\oms-test-{}-{}",
+            process::id(),
+            NEXT_PIPE.fetch_add(1, Ordering::Relaxed)
+        )))
+        .unwrap();
         let attributes = SECURITY_ATTRIBUTES {
             nLength: 24,
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        // SAFETY: the caller keeps the descriptor alive. The event has no name.
-        let event = unsafe { CreateEventW(&raw const attributes, 1, 0, ptr::null()) };
-        assert!(!event.is_null(), "{}", io::Error::last_os_error());
-        // SAFETY: CreateEventW succeeded, so this is an open handle that nothing else owns.
-        let event = unsafe { OwnedHandle::from_raw_handle(event) };
-        ObjectSecurity::read(event.as_handle(), SE_KERNEL_OBJECT).unwrap()
+        // SAFETY: the name ends with a null, and the caller keeps the descriptor alive.
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE,
+                1,
+                0,
+                0,
+                0,
+                &raw const attributes,
+            )
+        };
+        assert_ne!(pipe, INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
+        // SAFETY: CreateNamedPipeW succeeded, so this is an open handle that nothing else owns.
+        let pipe = unsafe { OwnedHandle::from_raw_handle(pipe) };
+        ObjectSecurity::read(pipe.as_handle(), SE_KERNEL_OBJECT).unwrap()
     }
 
     #[test]

@@ -38,6 +38,7 @@ use crate::error::ConfinementError;
 /// Name of the folder in the local application data of the user.
 const ROOT_NAME: &str = "oms-sandbox";
 const LEASE_NAME: &str = "lease";
+const REGISTRATION_LOCK_NAME: &str = "registration.lock";
 const PROGRAM_DIR_NAME: &str = "program";
 
 /// How long the sandbox of a program that nobody runs is kept.
@@ -77,7 +78,7 @@ impl SandboxStorage {
     ) -> Result<PathBuf, ConfinementError> {
         let dir = self.dir.join(PROGRAM_DIR_NAME);
         create_readable_dir(&dir, container)
-            .and_then(|()| copy_into(&dir, program))
+            .and_then(|()| copy_once(&self.dir, &dir, program))
             .map_err(failed("copy the program into the sandbox", program))
     }
 }
@@ -104,6 +105,19 @@ pub(super) fn local_app_data() -> Result<PathBuf, ConfinementError> {
 
 fn root_dir() -> Result<PathBuf, ConfinementError> {
     Ok(local_app_data()?.join(ROOT_NAME))
+}
+
+/// Keep every other OMS of this user from registering or removing a container until the result is
+/// dropped. Windows does both in several steps, and a second call in between fails, or finds a
+/// container whose folder does not exist yet.
+pub(super) fn lock_registration() -> io::Result<File> {
+    let root = oms_platform_user::data_home()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
+        .join(ROOT_NAME);
+    private::create_dir_all(&root)?;
+    let lock = private::open_or_create_file(&root.join(REGISTRATION_LOCK_NAME))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// Create the folder and mark it as in use. Others can do the same at the same time. If the folder
@@ -171,6 +185,15 @@ fn create_readable_dir(dir: &Path, container: &AppContainer) -> io::Result<()> {
     Err(error)
 }
 
+/// Copy the program while no other start of the same sandbox does. Windows neither replaces nor
+/// always opens a file that another start is just publishing or running.
+fn copy_once(sandbox: &Path, dir: &Path, program: &Path) -> io::Result<PathBuf> {
+    // Closing the file ends the lock. The lease has its own handle and is not affected.
+    let lock = open_lease(sandbox)?;
+    lock.lock()?;
+    copy_into(dir, program)
+}
+
 fn copy_into(dir: &Path, program: &Path) -> io::Result<PathBuf> {
     static NEXT_COPY: AtomicU64 = AtomicU64::new(0);
 
@@ -181,27 +204,23 @@ fn copy_into(dir: &Path, program: &Path) -> io::Result<PathBuf> {
     if copy.exists() && have_same_content(program, &copy)? {
         return Ok(copy);
     }
-    // A finished copy appears at once, so another OMS never starts half of it.
+    // A finished copy appears at once, so an OMS that is killed never leaves half of it.
     let unfinished = dir.join(format!(
         "{}-{}.part",
         process::id(),
         NEXT_COPY.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = write_copy(program, &unfinished).and_then(|()| fs::rename(&unfinished, &copy));
-    let Err(error) = result else {
-        return Ok(copy);
-    };
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "the copy decides the result, and the folder is removed later anyway"
-    )]
-    let _ = fs::remove_file(&unfinished);
-    // Another start may have published the same copy and run it, and Windows does not replace the
-    // file of a running program.
-    if copy.exists() && have_same_content(program, &copy)? {
-        return Ok(copy);
+    let result = write_copy(program, &unfinished)
+        .and_then(|()| oms_platform_user::rename(&unfinished, &copy));
+    if let Err(error) = result {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the copy error is returned, and the folder is removed later anyway"
+        )]
+        let _ = fs::remove_file(&unfinished);
+        return Err(error);
     }
-    Err(error)
+    Ok(copy)
 }
 
 /// Copy only the content, not other streams or attributes of the file.
@@ -355,21 +374,20 @@ mod tests {
         let copies = dir.0.join("copies");
         fs::create_dir(&copies).expect("create the folder");
         fs::write(&program, vec![7; 1024 * 1024]).expect("write");
-        let start = std::sync::Barrier::new(8);
+        let start = || {
+            let copy = copy_once(&dir.0, &copies, &program).expect("copy");
+            // Without delete sharing, as for a running program, nobody can replace it.
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(copy)
+                .expect("open the copy")
+        };
         thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    start.wait();
-                    let copy = copy_into(&copies, &program).expect("copy");
-                    // Without delete sharing, as for a running program, nobody can replace it.
-                    let _running = OpenOptions::new()
-                        .read(true)
-                        .share_mode(FILE_SHARE_READ)
-                        .open(copy)
-                        .expect("open the copy");
-                    start.wait();
-                });
-            }
+            // Every start has begun before the first one is waited for.
+            let starts = [(); 8].map(|()| scope.spawn(start));
+            let running = starts.map(|start| start.join().expect("a start succeeds"));
+            assert_eq!(running.len(), 8);
         });
         assert_eq!(fs::read_dir(&copies).expect("list").count(), 1);
     }

@@ -204,9 +204,20 @@ async fn handles_are_not_inherited() {
     let status = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
     assert_ne!(status, 0);
     let number = handle.addr().to_string();
-    // The number can belong to another handle of the probe, so only the content counts.
-    let result = output(&policy("handles"), &["read-handle", &number]).await;
+    let inherited = process::Command::new(PROBE)
+        .args(["read-handle", &number])
+        .output()
+        .expect("run the probe without a sandbox");
+    assert_eq!(
+        String::from_utf8_lossy(&inherited.stdout).trim(),
+        "OK:secret"
+    );
+
+    // Windows ends a program in a container that uses a handle it does not have. The number can
+    // also belong to another handle of the probe.
+    let (result, success) = run(&policy("handles"), &["read-handle", &number]).await;
     assert!(!result.contains("secret"), "{result}");
+    assert!(success || result.contains("0xc0000008"), "{result}");
 }
 
 #[tokio::test]

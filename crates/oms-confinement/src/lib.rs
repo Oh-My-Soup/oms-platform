@@ -8,7 +8,7 @@
 //! - macOS: a Seatbelt profile that denies by default, applied by `/usr/bin/sandbox-exec`, resource
 //!   limits, and a process group whose leader is a watcher that kills it when this program ends.
 //!   There is no memory limit.
-//! - Windows: an `AppContainer` without capabilities, a job object and process mitigation policies.
+//! - Windows: a less privileged `AppContainer`, a job object and process mitigation policies.
 //!   Policies that grant paths or set a working directory are refused, and there is no limit for
 //!   the size of files or the number of handles. The program can read the folders of Windows and of
 //!   installed programs, and has one folder of its own that it can write to.

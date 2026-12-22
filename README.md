@@ -56,6 +56,7 @@ What Landlock does not cover is left to the seccomp filter:
 - Programs run in the Windows folder as working directory. Scripts for `cmd.exe` cannot run directly. If the sandbox cannot read the program, a copy in `%LOCALAPPDATA%\oms-sandbox` runs. Other files next to the program are not copied.
 - The program can read what Windows lets every sandboxed app read, such as the Windows and `Program Files` folders. It can write to one folder of its own below `%LOCALAPPDATA%\Packages`. OMS removes the folders of a sandbox after a day without use.
 - Without the services Windows Firewall and Base Filtering Engine, a policy without network access is refused.
+- With network access or permission to start other programs, it can also read the registry as far as sandboxed apps may.
 - With network access, connections to the same computer stay blocked.
 - A program that may not start others has no console and cannot use the window system.
 
