@@ -18,7 +18,7 @@
 use std::{
     collections::HashSet,
     ffi::{CStr, CString, c_char, c_int, c_void},
-    fmt, io, mem, ptr,
+    fmt, io, mem, ptr, thread,
     time::{Duration, Instant},
 };
 
@@ -32,8 +32,8 @@ const MARKERS: usize = 8;
 const CONTROLS: usize = 24;
 const NAME_BYTES: usize = 8;
 
-/// Passes without a new process that end the search. One pass can miss a process that started
-/// another one and ended.
+/// Passes without a member that end the search. A member can start another process and end while
+/// one pass runs.
 const QUIET_PASSES: usize = 2;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -102,15 +102,19 @@ fn find_symbol(name: &CStr) -> Option<*mut c_void> {
 }
 
 /// A process that cannot be confused with a later one that has the same process ID.
+///
+/// The token is only valid until the process replaces its program with `exec`, which gives it a
+/// new version. The unique ID stays the same.
 #[derive(Debug, Clone, Copy)]
 struct Process {
-    token: AuditToken,
+    pid: libc::pid_t,
+    pid_version: i32,
     /// Never reused, and higher for processes that started later.
     unique_id: u64,
 }
 
 impl Process {
-    /// Returns `None` if there is no such process anymore.
+    /// Returns `None` if there is no such process, if it ended, or if it is still being created.
     fn find(pid: libc::pid_t) -> Option<Self> {
         let mut info = UniqueIdentifierInfo::default();
         let size = c_int::try_from(size_of_val(&info)).ok()?;
@@ -124,21 +128,24 @@ impl Process {
                 size,
             )
         };
-        (written == size && info.pid_version != 0).then(|| Self {
-            token: AuditToken {
-                values: [
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    pid.cast_unsigned(),
-                    0,
-                    info.pid_version.cast_unsigned(),
-                ],
-            },
+        (written == size && info.pid_version != 0).then_some(Self {
+            pid,
+            pid_version: info.pid_version,
             unique_id: info.unique_id,
         })
+    }
+
+    fn token(self) -> AuditToken {
+        let (pid, version) = (self.pid.cast_unsigned(), self.pid_version.cast_unsigned());
+        AuditToken {
+            values: [0, 0, 0, 0, 0, pid, 0, version],
+        }
+    }
+
+    /// The same process with its new version, if it replaced its program since it was found.
+    fn after_exec(self) -> Option<Self> {
+        Self::find(self.pid)
+            .filter(|now| now.unique_id == self.unique_id && now.pid_version != self.pid_version)
     }
 }
 
@@ -219,78 +226,117 @@ impl RunMarker {
     ///
     /// # Errors
     ///
-    /// Every process is tried. Returns the first error, or a timeout if new processes keep
-    /// appearing.
+    /// Every process is tried. Returns the first error, or a timeout if there are still processes
+    /// after some seconds.
     pub(super) fn kill_members(&self, earlier: u32) -> io::Result<()> {
         let earlier = libc::pid_t::try_from(earlier)
             .ok()
             .and_then(Process::find)
             .map_or(0, |process| process.unique_id);
         let deadline = Instant::now() + SEARCH_TIMEOUT;
-        let mut killed = HashSet::new();
+        let mut unclear = HashSet::new();
         let mut first_error = None;
         let mut quiet_passes = 0;
         while quiet_passes < QUIET_PASSES {
-            let mut found: Vec<Process> = list_processes()?
-                .into_iter()
-                .filter_map(Process::find)
-                .filter(|process| {
-                    process.unique_id > earlier
-                        && !killed.contains(&process.unique_id)
-                        && self.is_member(process.token)
-                })
-                .collect();
-            if found.is_empty() {
+            let mut members = Vec::new();
+            let mut is_quiet = true;
+            let processes = list_processes()?.into_iter().filter_map(Process::find);
+            for process in processes.filter(|process| process.unique_id > earlier) {
+                match self.membership(process) {
+                    Some(true) => members.push(process),
+                    Some(false) => {}
+                    // Asked once more in the next pass.
+                    None => is_quiet &= !unclear.insert(process.unique_id),
+                }
+            }
+            // A member that was killed is found until it is gone. Before that, it can still be
+            // about to finish a fork, and the new process cannot be found yet.
+            if members.is_empty() && is_quiet {
                 quiet_passes += 1;
                 continue;
             }
             quiet_passes = 0;
             // All are stopped first, so that none can replace another that was killed.
             for signal in [libc::SIGSTOP, libc::SIGKILL] {
-                for process in &mut found {
-                    if let Err(error) = self.signal(&mut process.token, signal) {
+                for process in &members {
+                    if let Err(error) = self.signal(*process, signal) {
                         first_error.get_or_insert(error);
                     }
                 }
             }
-            killed.extend(found.iter().map(|process| process.unique_id));
             if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the sandboxed program keeps starting processes",
-                ));
+                return Err(first_error.unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "processes of the sandboxed program are still running",
+                    )
+                }));
             }
+            thread::yield_now();
         }
         first_error.map_or(Ok(()), Err)
     }
 
-    fn is_member(&self, token: AuditToken) -> bool {
+    /// Whether the process belongs to this sandbox. Returns `None` if that cannot be told, for
+    /// example because it is about to end.
+    fn membership(&self, mut process: Process) -> Option<bool> {
+        loop {
+            let answer = self.check(process.token());
+            // An answer for the version before an `exec` says nothing about the process.
+            match process.after_exec() {
+                Some(now) => process = now,
+                None => return answer,
+            }
+        }
+    }
+
+    fn check(&self, token: AuditToken) -> Option<bool> {
+        let answer = |code: c_int| match code {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
         // SAFETY: without a filter type the function reads no further argument, and a null
         // operation asks whether the process has a sandbox.
         let sandboxed =
-            unsafe { (self.calls.sandbox_check)(token, ptr::null(), SANDBOX_FILTER_NONE) } == 1;
-        let allows = |name: &CString| {
-            // SAFETY: this filter type takes one more argument, a NUL-terminated name. Both
-            // strings outlive the call.
-            let denied = unsafe {
-                (self.calls.sandbox_check)(
-                    token,
-                    c"mach-lookup".as_ptr(),
-                    SANDBOX_FILTER_GLOBAL_NAME | self.calls.no_report,
-                    name.as_ptr(),
-                )
-            };
-            denied == 0
-        };
-        sandboxed && self.markers.iter().all(allows) && !self.controls.iter().any(allows)
+            unsafe { (self.calls.sandbox_check)(token, ptr::null(), SANDBOX_FILTER_NONE) };
+        if !answer(sandboxed)? {
+            return Some(false);
+        }
+        for (names, expected) in [(&self.markers, false), (&self.controls, true)] {
+            for name in names {
+                // SAFETY: this filter type takes one more argument, a NUL-terminated name. Both
+                // strings outlive the call.
+                let denied = unsafe {
+                    (self.calls.sandbox_check)(
+                        token,
+                        c"mach-lookup".as_ptr(),
+                        SANDBOX_FILTER_GLOBAL_NAME | self.calls.no_report,
+                        name.as_ptr(),
+                    )
+                };
+                if answer(denied)? != expected {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
     }
 
-    /// Send a signal. It is not an error if the process already ended.
-    fn signal(&self, token: &mut AuditToken, signal: c_int) -> io::Result<()> {
-        // SAFETY: `token` is live and writable for the whole call.
-        match unsafe { (self.calls.signal)(token, signal) } {
-            0 | libc::ESRCH => Ok(()),
-            error => Err(io::Error::from_raw_os_error(error)),
+    /// Send a signal, also if the process replaces its program at this moment. It is not an error
+    /// if the process already ended.
+    fn signal(&self, mut process: Process, signal: c_int) -> io::Result<()> {
+        loop {
+            let mut token = process.token();
+            // SAFETY: `token` is live and writable for the whole call.
+            match unsafe { (self.calls.signal)(&raw mut token, signal) } {
+                0 => return Ok(()),
+                libc::ESRCH => match process.after_exec() {
+                    Some(now) => process = now,
+                    None => return Ok(()),
+                },
+                error => return Err(io::Error::from_raw_os_error(error)),
+            }
         }
     }
 }

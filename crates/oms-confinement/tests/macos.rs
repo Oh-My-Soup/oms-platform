@@ -602,6 +602,23 @@ async fn jobs_of_a_shell_with_their_own_groups_are_killed_with_it() {
     assert_stops(job).await;
 }
 
+/// The job gets a new identity in the kernel when its shell replaces itself with `sleep`. The kill
+/// comes at about that moment.
+#[tokio::test]
+async fn jobs_that_just_start_their_program_are_killed() {
+    let policy = shell_policy().with_allow_process_groups(true);
+    let script = "set -m; sleep 300 >/dev/null & echo $!; read -r line";
+    let mut jobs = Vec::new();
+    for _ in 0..100 {
+        let mut shell = spawn_confined(&policy, ["-c", script]).unwrap();
+        jobs.push(read_pid(shell.take_stdout(), 0).await);
+        shell.kill_tree().await.unwrap();
+    }
+    for job in jobs {
+        assert_stops(job).await;
+    }
+}
+
 #[tokio::test]
 async fn kill_and_drop_end_the_whole_group() {
     let exe = probe_bin();
