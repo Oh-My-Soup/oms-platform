@@ -81,7 +81,8 @@ impl RevocableChildren {
         let mut attached = attached.lock().await;
         if self.is_revoked() {
             drop(attached);
-            if let Some(mut child) = slot.lock().await.take() {
+            let child = slot.lock().await.take();
+            if let Some(mut child) = child {
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort kill: the caller gets Revoked either way and dropping the child retries the kill"
