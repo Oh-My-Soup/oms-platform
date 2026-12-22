@@ -489,8 +489,7 @@ fn deny_ioctl_requests(builder: &mut BpfBuilder, inode_flags: bool, signal_owner
 /// - Async-signal-safe: performs zero heap allocations.
 /// - Caller MUST have already set `PR_SET_NO_NEW_PRIVS = 1`.
 pub(crate) unsafe fn install_in_pre_exec(insns: &[SockFilter]) -> Result<(), io::Error> {
-    let len = u16::try_from(insns.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seccomp filter too large"))?;
+    let len = u16::try_from(insns.len()).map_err(|_| io::Error::from_raw_os_error(libc::E2BIG))?;
     let prog = SockFprog {
         len,
         filter: insns.as_ptr(),

@@ -55,7 +55,6 @@ fn spawn_with_landlock_abi(
     let landlock_abi_version = prepared_landlock.abi_version();
     let allow_proc_self_status = prepared_landlock.allow_proc_self_status();
     let canonical_exec_path = prepared_landlock.canonical_exec_path().to_path_buf();
-    let fallback_max_fd = prepared_rlimits.parent_nofile_fallback_cap();
     let lead_session = policy.allow_process_groups;
     #[expect(unsafe_code, reason = "calls getpid(2) through libc")]
     // SAFETY: `getpid` takes no arguments, accesses no caller memory and cannot fail.
@@ -119,7 +118,7 @@ fn spawn_with_landlock_abi(
 
             // Mark all inherited FDs >= 3 as FD_CLOEXEC so nothing above stdio survives execve,
             // while keeping Rust's internal CLOEXEC error pipe intact until execve.
-            fd_hygiene::mark_fds_above_stdio_cloexec_in_pre_exec(fallback_max_fd)?;
+            fd_hygiene::mark_fds_above_stdio_cloexec()?;
 
             // Apply non-NOFILE resource limits (CORE, FSIZE, AS, CPU, NPROC).
             prepared_rlimits.apply_pre_in_pre_exec()?;

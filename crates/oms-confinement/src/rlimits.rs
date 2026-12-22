@@ -24,9 +24,6 @@ pub(crate) struct PreparedRlimits {
     pre_entries: [Option<(Resource, libc::rlimit)>; 5],
     /// `RLIMIT_NOFILE` applied after closing the Landlock ruleset FD.
     nofile: Option<libc::rlimit>,
-    /// Current parent `RLIMIT_NOFILE` soft cap (used only if `close_range` fallback is needed).
-    #[cfg(target_os = "linux")]
-    parent_nofile_cur: i32,
 }
 
 impl PreparedRlimits {
@@ -55,25 +52,15 @@ impl PreparedRlimits {
             }
         }
 
-        let current_nofile = query_limit(libc::RLIMIT_NOFILE, "RLIMIT_NOFILE")?;
-        #[cfg(target_os = "linux")]
-        let parent_nofile_cur = (current_nofile.rlim_cur.min(65_536)) as i32;
-
         let nofile = limits
             .max_open_files
-            .map(|requested| clamp_to_current(current_nofile, requested));
+            .map(|requested| clamped_limit(libc::RLIMIT_NOFILE, "RLIMIT_NOFILE", requested))
+            .transpose()?;
 
         Ok(Self {
             pre_entries,
             nofile,
-            #[cfg(target_os = "linux")]
-            parent_nofile_cur,
         })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn parent_nofile_fallback_cap(&self) -> i32 {
-        self.parent_nofile_cur.max(1024)
     }
 
     /// Apply non-NOFILE resource limits inside `pre_exec`.
