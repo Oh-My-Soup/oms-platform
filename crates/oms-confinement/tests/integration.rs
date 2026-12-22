@@ -19,10 +19,7 @@ use std::{
         unix::fs::PermissionsExt,
     },
     path::{Path, PathBuf},
-    sync::{
-        Once,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -236,15 +233,11 @@ async fn test_4_tcp_and_udp_sockets_fail_with_eperm_via_seccomp() {
 
 #[tokio::test]
 async fn test_5_no_new_privs_seccomp_env_and_fd_hygiene() {
-    // Set a secret environment variable once in the parent process (avoids concurrent env mutation).
-    static SET_SECRET_ENV: Once = Once::new();
-
     let allowed = TempDir::new("allowed-t5");
 
-    let secret_key = "SECRET_PARENT_ENV";
-    SET_SECRET_ENV.call_once(|| {
-        std::env::set_var(secret_key, "super-secret-api-key-value");
-    });
+    // The host has this variable, so that its absence in the child proves something.
+    let host_variable = "PATH";
+    assert!(std::env::var(host_variable).is_ok_and(|value| !value.is_empty()));
 
     // Open an extra file descriptor WITHOUT O_CLOEXEC to verify FD hygiene strips it across execve.
     let mut pipe_fds = [0i32; 2];
@@ -270,7 +263,7 @@ async fn test_5_no_new_privs_seccomp_env_and_fd_hygiene() {
         .with_env("ALLOWED_TEST_VAR", "explicitly-permitted");
 
     let fd_str = leaked_candidate_fd.to_string();
-    let (stdout, _) = run_probe_output(&policy, &["inspect-env-fd", secret_key, &fd_str]).await;
+    let (stdout, _) = run_probe_output(&policy, &["inspect-env-fd", host_variable, &fd_str]).await;
 
     // Keep parent FDs open until after the child completes.
     drop(read_fd);
@@ -318,7 +311,7 @@ async fn test_5_no_new_privs_seccomp_env_and_fd_hygiene() {
     assert_eq!(
         kv.get("SECRET_ENV"),
         Some(&"ABSENT"),
-        "SECRET_PARENT_ENV must NOT be inherited"
+        "variables of the host must NOT be inherited"
     );
     assert_eq!(
         kv.get("ALLOWED_ENV"),
