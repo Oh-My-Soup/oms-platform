@@ -127,10 +127,9 @@ pub fn kill_process_group(leader_pid: u32) -> io::Result<()> {
             )
         })?;
 
-    #[expect(unsafe_code, reason = "calls kill(2) through libc")]
-    // SAFETY: `kill` takes two integers and accesses no caller memory. `group` is at least 2,
-    // so negating it cannot overflow and never yields 0 or -1.
-    let ret = unsafe { libc::kill(-group, libc::SIGKILL) };
+    #[expect(unsafe_code, reason = "calls killpg(3) through libc")]
+    // SAFETY: `killpg` takes two integers and accesses no caller memory.
+    let ret = unsafe { libc::killpg(group, libc::SIGKILL) };
     if ret != 0 {
         let error = io::Error::last_os_error();
         let nothing_to_kill = match error.raw_os_error() {

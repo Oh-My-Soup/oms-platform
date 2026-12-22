@@ -6,6 +6,9 @@
 //! - [`canonicalize`], [`shell_path`], [`rename`] and [`sync_directory`] hide differences between
 //!   the file systems.
 
+#![deny(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
+
 mod atomic_file;
 mod directories;
 mod paths;

@@ -1,4 +1,8 @@
-#![allow(clippy::let_underscore_must_use, reason = "test code")]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
 
 #[cfg(windows)]
 mod windows;

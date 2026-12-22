@@ -157,24 +157,28 @@ impl BpfBuilder {
             })
     }
 
+    /// How many instructions a jump from `from_pc` to `label` skips. Classic BPF only jumps forward.
+    fn distance(&self, from_pc: usize, label: Label) -> Result<usize, ConfinementError> {
+        let target = self.label_position(label)?;
+        target
+            .checked_sub(from_pc)
+            .and_then(|steps| steps.checked_sub(1))
+            .ok_or_else(|| ConfinementError::SeccompProgramError {
+                reason: format!("non-forward BPF jump from {from_pc} to {target}"),
+            })
+    }
+
     fn resolve_rel(&self, from_pc: usize, target: JumpTarget) -> Result<u8, ConfinementError> {
-        match target {
-            JumpTarget::Next => Ok(0),
-            JumpTarget::Label(lbl) => {
-                let dst = self.label_position(lbl)?;
-                if dst <= from_pc {
-                    return Err(ConfinementError::SeccompProgramError {
-                        reason: format!("non-forward BPF jump from {from_pc} to {dst}"),
-                    });
-                }
-                let delta = dst - from_pc - 1;
-                u8::try_from(delta).map_err(|_| ConfinementError::SeccompProgramError {
-                    reason: format!(
-                        "BPF conditional jump offset {delta} exceeds u8::MAX (from {from_pc} to {dst})"
-                    ),
-                })
-            }
-        }
+        let label = match target {
+            JumpTarget::Next => return Ok(0),
+            JumpTarget::Label(label) => label,
+        };
+        let distance = self.distance(from_pc, label)?;
+        u8::try_from(distance).map_err(|_| ConfinementError::SeccompProgramError {
+            reason: format!(
+                "BPF conditional jump offset {distance} from {from_pc} to {label:?} exceeds u8::MAX"
+            ),
+        })
     }
 
     pub(super) fn finish(self) -> Result<BpfProgram, ConfinementError> {
@@ -205,14 +209,9 @@ impl BpfBuilder {
                         operand,
                     });
                 }
-                PendingInsn::JumpAlways(lbl) => {
-                    let dst = self.label_position(lbl)?;
-                    if dst <= pc {
-                        return Err(ConfinementError::SeccompProgramError {
-                            reason: format!("non-forward BPF JA from {pc} to {dst}"),
-                        });
-                    }
-                    let delta = u32::try_from(dst - pc - 1).map_err(|_| {
+                PendingInsn::JumpAlways(label) => {
+                    let distance = self.distance(pc, label)?;
+                    let operand = u32::try_from(distance).map_err(|_| {
                         ConfinementError::SeccompProgramError {
                             reason: "BPF JA offset overflow".to_owned(),
                         }
@@ -221,7 +220,7 @@ impl BpfBuilder {
                         code: BPF_JMP_JA,
                         jt: 0,
                         jf: 0,
-                        operand: delta,
+                        operand,
                     });
                 }
             }

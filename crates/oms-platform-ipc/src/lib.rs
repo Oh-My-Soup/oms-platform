@@ -4,6 +4,9 @@
 //! Both sides refuse a program of another user. The listener checks each client before
 //! [`LocalListener::accept`] returns it, and [`LocalStream::connect`] checks who runs the listener.
 
+#![deny(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
+
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

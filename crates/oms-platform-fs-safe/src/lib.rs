@@ -13,6 +13,7 @@
 //! `unsafe` code is denied across the crate except inside the system modules below `handle`.
 
 #![deny(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
 
 mod collisions;
 mod error;

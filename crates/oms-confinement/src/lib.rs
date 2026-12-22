@@ -45,6 +45,9 @@
 //! [`ProcessTree`] and [`spawn_clean_env`] are for programs without a sandbox that still have to be
 //! stopped as a whole.
 
+#![deny(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
+
 mod applied;
 mod backend;
 mod child;

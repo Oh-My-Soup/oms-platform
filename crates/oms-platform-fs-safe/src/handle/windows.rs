@@ -597,7 +597,7 @@ fn long_name(handle: &OwnedHandle) -> io::Result<String> {
                 .unwrap_or(written);
             return String::from_utf16(name).map_err(io::Error::other);
         }
-        path.resize(length + 1, 0);
+        path.resize(length.saturating_add(1), 0);
     }
 }
 
@@ -637,7 +637,7 @@ fn named_streams(handle: &OwnedHandle) -> io::Result<Vec<String>> {
             Err(error)
                 if is_code(&error, ERROR_MORE_DATA) && buffer.len() < MAX_STREAM_BUFFER_LEN =>
             {
-                buffer = vec![0; buffer.len() * 2];
+                buffer = vec![0; buffer.len().saturating_mul(2)];
             }
             Err(error) => return Err(error),
         }

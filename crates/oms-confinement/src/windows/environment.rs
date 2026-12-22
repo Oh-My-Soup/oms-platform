@@ -84,13 +84,14 @@ pub(super) fn command_line(program: &Path, args: &[OsString]) -> io::Result<Vec<
 /// Backslashes are only special before a quote, where each has to be doubled.
 fn push_quoted(line: &mut Vec<u16>, arg: &OsStr) {
     line.push(QUOTE);
-    let mut backslashes = 0;
+    let mut backslashes = 0_usize;
     for unit in arg.encode_wide() {
         if unit == BACKSLASH {
-            backslashes += 1;
+            backslashes = backslashes.saturating_add(1);
         } else {
             if unit == QUOTE {
-                line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+                line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+                line.push(BACKSLASH);
             }
             backslashes = 0;
         }

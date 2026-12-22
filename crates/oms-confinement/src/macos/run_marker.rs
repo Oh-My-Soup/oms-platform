@@ -233,10 +233,10 @@ impl RunMarker {
             .ok()
             .and_then(Process::find)
             .map_or(0, |process| process.unique_id);
-        let deadline = Instant::now() + SEARCH_TIMEOUT;
+        let started = Instant::now();
         let mut unclear = HashSet::new();
         let mut first_error = None;
-        let mut quiet_passes = 0;
+        let mut quiet_passes = 0_usize;
         while quiet_passes < QUIET_PASSES {
             let mut members = Vec::new();
             let mut is_quiet = true;
@@ -252,7 +252,7 @@ impl RunMarker {
             // A member that was killed is found until it is gone. Before that, it can still be
             // about to finish a fork, and the new process cannot be found yet.
             if members.is_empty() && is_quiet {
-                quiet_passes += 1;
+                quiet_passes = quiet_passes.saturating_add(1);
                 continue;
             }
             quiet_passes = 0;
@@ -264,7 +264,7 @@ impl RunMarker {
                     }
                 }
             }
-            if Instant::now() >= deadline {
+            if started.elapsed() >= SEARCH_TIMEOUT {
                 return Err(first_error.unwrap_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -345,7 +345,9 @@ impl RunMarker {
 fn list_processes() -> io::Result<Vec<libc::pid_t>> {
     // SAFETY: a null buffer of size 0 only asks for the number of processes.
     let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
-    let mut capacity = usize::try_from(count).unwrap_or(0) + SPARE_ENTRIES;
+    let mut capacity = usize::try_from(count)
+        .unwrap_or(0)
+        .saturating_add(SPARE_ENTRIES);
     loop {
         let mut pids: Vec<libc::pid_t> = vec![0; capacity];
         let size = c_int::try_from(size_of_val(pids.as_slice())).map_err(io::Error::other)?;
@@ -361,6 +363,6 @@ fn list_processes() -> io::Result<Vec<libc::pid_t>> {
             pids.truncate(listed);
             return Ok(pids);
         }
-        capacity *= 2;
+        capacity = capacity.saturating_mul(2);
     }
 }

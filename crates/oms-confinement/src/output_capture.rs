@@ -151,7 +151,7 @@ impl BoundedCapture {
         buffer.seen_bytes = buffer.seen_bytes.saturating_add(chunk.len() as u64);
         let (kept, dropped) = chunk.split_at(self.remaining.min(chunk.len()));
         buffer.kept.extend_from_slice(kept);
-        self.remaining -= kept.len();
+        self.remaining = self.remaining.saturating_sub(kept.len());
         self.truncated |= !dropped.is_empty();
     }
 

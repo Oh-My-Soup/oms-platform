@@ -28,7 +28,7 @@ impl DescriptorList {
                 proc_fd: 0,
                 proc_fdtype: 0,
             };
-            open * 2 + SPARE_ENTRIES
+            open.saturating_mul(2).saturating_add(SPARE_ENTRIES)
         ];
         Self { entries }
     }

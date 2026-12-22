@@ -1,5 +1,7 @@
 //! Runs the filter program in a small BPF interpreter to check every branch.
 
+#![allow(clippy::arithmetic_side_effects, reason = "test code")]
+
 use super::*;
 use crate::linux::seccomp::bpf::{
     BPF_JMP_JA, BPF_JMP_JEQ_K, BPF_JMP_JGE_K, BPF_JMP_JSET_K, BPF_LD_W_ABS, BPF_RET_K,

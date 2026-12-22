@@ -123,10 +123,10 @@ pub(super) fn lock_registration() -> io::Result<File> {
 /// Create the folder and mark it as in use. Others can do the same at the same time. If the folder
 /// is being removed, wait until it is gone.
 fn open_lease(dir: &Path) -> io::Result<File> {
-    let deadline = Instant::now() + REMOVAL_TIMEOUT;
+    let started = Instant::now();
     loop {
         match try_open_lease(dir) {
-            Err(error) if is_removal(&error) && Instant::now() < deadline => {
+            Err(error) if is_removal(&error) && started.elapsed() < REMOVAL_TIMEOUT => {
                 thread::sleep(REMOVAL_POLL_INTERVAL);
             }
             result => return result,

@@ -121,14 +121,14 @@ pub(crate) enum Stream {
 
 pub(crate) async fn connect(path: &Path) -> io::Result<Stream> {
     let pipe_name = pipe_name(path)?;
-    let mut retries = BUSY_RETRIES;
+    let mut retries = 0..BUSY_RETRIES;
     let pipe = loop {
         // Tokio opens the pipe so that the listener can identify this process, but not act as it.
         match ClientOptions::new().open(&pipe_name) {
             Err(error)
-                if retries > 0 && error.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed()) =>
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed())
+                    && retries.next().is_some() =>
             {
-                retries -= 1;
                 sleep(BUSY_RETRY_DELAY).await;
             }
             opened => break opened?,

@@ -28,8 +28,12 @@ pub(super) fn is_running(pid: u32) -> bool {
 pub(super) fn group_has_running_member(group: libc::pid_t) -> bool {
     // SAFETY: a null buffer of size 0 only asks for the number of entries.
     let count = unsafe { libc::proc_listpgrppids(group, ptr::null_mut(), 0) };
-    let mut members: Vec<libc::pid_t> =
-        vec![0; usize::try_from(count).unwrap_or(0) + SPARE_ENTRIES];
+    let mut members: Vec<libc::pid_t> = vec![
+        0;
+        usize::try_from(count)
+            .unwrap_or(0)
+            .saturating_add(SPARE_ENTRIES)
+    ];
     let Ok(size) = libc::c_int::try_from(size_of_val(members.as_slice())) else {
         return true;
     };
