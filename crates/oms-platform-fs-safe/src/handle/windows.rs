@@ -391,9 +391,8 @@ impl DirHandle {
                     ptr::write(buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>(), header);
                     let name_dst = buf
                         .as_mut_ptr()
-                        .cast::<u8>()
-                        .add(header_prefix)
-                        .cast::<u16>();
+                        .cast::<u16>()
+                        .add(header_prefix / size_of::<u16>());
                     ptr::copy_nonoverlapping(name_units.as_ptr(), name_dst, name_units.len());
                 }
                 let mut status_block = IO_STATUS_BLOCK::default();

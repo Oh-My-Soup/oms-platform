@@ -1,11 +1,14 @@
 //! Opens one name below a directory on macOS.
 
-#![expect(unsafe_code, reason = "reads the location of errno")]
+#![expect(
+    unsafe_code,
+    reason = "calls renameatx_np and reads the location of errno"
+)]
 
 use std::{
     ffi::CStr,
     io,
-    os::fd::{BorrowedFd, OwnedFd},
+    os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
 };
 
 use super::unix::{OpenStrategy, openat_nofollow};
@@ -24,15 +27,36 @@ pub(super) fn open_beneath(
     openat_nofollow(dir, name, flags, mode)
 }
 
-/// Signals fallback to `fstatat` + `renameat` on macOS (macOS `renameatx_np` is optional across
-/// filesystems).
+/// Renames without replacing an existing file. Returns `false` if the file system cannot do that in
+/// one step.
 pub(super) fn rename_noreplace(
-    _old_dir: BorrowedFd<'_>,
-    _old_name: &CStr,
-    _new_dir: BorrowedFd<'_>,
-    _new_name: &CStr,
+    old_dir: BorrowedFd<'_>,
+    old_name: &CStr,
+    new_dir: BorrowedFd<'_>,
+    new_name: &CStr,
 ) -> io::Result<bool> {
-    Ok(false)
+    loop {
+        // SAFETY: Both directories are open for the whole call, and both names are NUL-terminated
+        // single path components.
+        let result = unsafe {
+            libc::renameatx_np(
+                old_dir.as_raw_fd(),
+                old_name.as_ptr(),
+                new_dir.as_raw_fd(),
+                new_name.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        if result == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::ENOTSUP | libc::EINVAL) => return Ok(false),
+            _ => return Err(error),
+        }
+    }
 }
 
 /// The calling thread's `errno`.
