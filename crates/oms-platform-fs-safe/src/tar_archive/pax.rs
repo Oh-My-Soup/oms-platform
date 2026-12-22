@@ -1,7 +1,11 @@
 //! The records of PAX extended headers, `<length> <key>=<value>\n` each.
 
-use super::{header::parse_number, invalid};
+use super::{header::parse_digits, invalid};
 use crate::error::FsSafeError;
+
+/// Start of the keys with which GNU tar and libarchive describe a sparse file. Its entry looks like
+/// a regular file, but its payload begins with a map of the holes.
+const SPARSE_PREFIX: &str = "GNU.sparse.";
 
 /// What a PAX `x` header says about the entry behind it.
 #[derive(Debug, Default)]
@@ -9,6 +13,7 @@ pub(super) struct PaxOverrides {
     pub(super) path: Option<String>,
     pub(super) size: Option<u64>,
     pub(super) has_link_target: bool,
+    pub(super) is_sparse: bool,
 }
 
 impl PaxOverrides {
@@ -28,7 +33,7 @@ impl PaxOverrides {
                 "linkpath" => overrides.has_link_target = true,
                 "size" => {
                     let size =
-                        parse_number(value, 10).ok_or_else(|| FsSafeError::InvalidArchive {
+                        parse_digits(value, 10).ok_or_else(|| FsSafeError::InvalidArchive {
                             reason: format!(
                                 "invalid PAX 'size' value '{}'",
                                 String::from_utf8_lossy(value)
@@ -36,6 +41,7 @@ impl PaxOverrides {
                         })?;
                     overrides.size = Some(size);
                 }
+                key if key.starts_with(SPARSE_PREFIX) => overrides.is_sparse = true,
                 _ => {}
             }
         }
@@ -48,7 +54,7 @@ impl PaxOverrides {
 pub(super) fn check_global(data: &[u8]) -> Result<(), FsSafeError> {
     for record in Records(data) {
         let (key, _) = record?;
-        if matches!(key, "path" | "linkpath" | "size") {
+        if matches!(key, "path" | "linkpath" | "size") || key.starts_with(SPARSE_PREFIX) {
             return Err(FsSafeError::InvalidArchive {
                 reason: format!("PAX global header must not override '{key}'"),
             });
@@ -81,7 +87,7 @@ fn split_record(data: &[u8]) -> Result<(KeyValue<'_>, &[u8]), FsSafeError> {
     let out_of_bounds = || invalid("PAX record length out of bounds");
     let (digits, _) = split_once(data, b' ')
         .ok_or_else(|| invalid("malformed PAX record (missing length delimiter)"))?;
-    let length = parse_number(digits, 10).ok_or_else(|| FsSafeError::InvalidArchive {
+    let length = parse_digits(digits, 10).ok_or_else(|| FsSafeError::InvalidArchive {
         reason: format!(
             "invalid PAX record length '{}'",
             String::from_utf8_lossy(digits)
@@ -121,6 +127,7 @@ mod tests {
         assert_eq!(overrides.path.as_deref(), Some("a\nb=c/d"));
         assert_eq!(overrides.size, Some(7));
         assert!(!overrides.has_link_target);
+        assert!(!overrides.is_sparse);
     }
 
     #[test]
@@ -133,8 +140,10 @@ mod tests {
             b"3 path=a\n",
             b"99 path=a\n",
             b"99999999999999999999 path=a\n",
+            b"+10 path=a\n",
             b"10 path=ab",
             b"8 path\n\n",
+            b"11 size=+5\n",
             b"8 size=\n",
             b"10 path=a\n10 path=b\n",
         ] {

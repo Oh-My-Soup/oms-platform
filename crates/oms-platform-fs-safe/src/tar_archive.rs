@@ -3,8 +3,8 @@
 //!
 //! - Corrupt header checksums and truncated headers or payloads are errors.
 //! - Only regular files and directories are accepted. Symlinks (`2`), hardlinks (`1`), devices
-//!   (`3`, `4`), FIFOs (`6`), GNU `LongLink` (`K`), sparse files (`S`) and unknown kinds are errors,
-//!   and so is a link target on a regular entry.
+//!   (`3`, `4`), FIFOs (`6`), GNU `LongLink` (`K`), sparse files (`S` or PAX `GNU.sparse.*`) and
+//!   unknown kinds are errors, and so is a link target on a regular entry.
 //! - The size of PAX and GNU metadata is limited before memory is allocated for it.
 
 mod header;
@@ -145,10 +145,17 @@ impl<R: Read> StrictTarReader<R> {
     ) -> Result<TarEntryHeader, FsSafeError> {
         let raw_path = extended.resolve_path(header.path);
         let pax = extended.pax.unwrap_or_default();
-        if header.has_link_target || pax.has_link_target {
+        let refused = if header.has_link_target || pax.has_link_target {
+            Some("link_target_on_regular_entry")
+        } else if pax.is_sparse {
+            Some("sparse")
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
             return Err(FsSafeError::UnsupportedEntryType {
                 path: raw_path,
-                kind: "link_target_on_regular_entry".to_owned(),
+                kind: refused.to_owned(),
             });
         }
 
@@ -274,6 +281,7 @@ fn unsupported_kind(typeflag: u8) -> String {
         b'4' => "block_device",
         b'6' => "fifo",
         b'K' => "gnu_long_link",
+        b'S' => "sparse",
         other => return format!("unknown_typeflag_0x{other:02x}"),
     };
     kind.to_owned()

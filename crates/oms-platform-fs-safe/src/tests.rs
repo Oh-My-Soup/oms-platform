@@ -787,6 +787,32 @@ fn extract_rejects_pax_linkpath_smuggling_and_rolls_back_on_preexisting_symlink(
     );
 }
 
+/// GNU tar and libarchive write a sparse file as a regular entry. Its payload starts with a map of
+/// the holes, so it must not be taken for the content of the file.
+#[test]
+fn extract_rejects_pax_sparse_files_before_leaving_artifacts() {
+    let tmp = TempTestDir::new("tar-pax-sparse");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    let mut builder = TarGzBuilder::default();
+    builder.push_file("first.txt", 0o644, b"ok");
+    builder.push_pax_records(&[
+        ("GNU.sparse.major", "1"),
+        ("GNU.sparse.minor", "0"),
+        ("GNU.sparse.name", "tool"),
+        ("GNU.sparse.realsize", "4096"),
+    ]);
+    builder.push_file("GNUSparseFile.0/tool", 0o755, b"1\n0\n4096\n");
+    let err =
+        extract_tar_gz_confined(&builder.finish_gz(), &dest, ExtractLimits::default()).unwrap_err();
+    assert!(
+        matches!(err, FsSafeError::UnsupportedEntryType { ref kind, .. } if kind == "sparse"),
+        "{err:?}"
+    );
+    assert_dir_is_empty(&dest);
+}
+
 #[test]
 fn extract_legitimate_archive_succeeds_with_restricted_permissions() {
     let ways_to_open: &[OpenRoot] = &[
@@ -1072,7 +1098,35 @@ fn extract_never_writes_into_an_existing_file() {
     assert!(!tmp.path().join("lib/new.txt").exists());
 }
 
-// ── 4. M1 Base-256 Overflow & Zero-Write Bounded Tar Inspection Tests ────────
+// ── 4. Numbers in Headers & Zero-Write Bounded Tar Inspection Tests ──────────
+
+#[test]
+fn parse_tar_number_accepts_octal_digits_only() {
+    for (field, value) in [
+        (b"0000644\0".as_slice(), 0o644),
+        (b"000644 \0", 0o644),
+        (b"  644 \0x", 0o644),
+        (b"\0\0\0", 0),
+        (b"77777777777\0", 0o777_7777_7777),
+    ] {
+        assert_eq!(
+            parse_tar_number(field).unwrap(),
+            value,
+            "{}",
+            field.escape_ascii()
+        );
+    }
+    for field in [b"+644\0".as_slice(), b"-1\0", b"648\0", b"6 4\0", b"0x1\0"] {
+        assert!(
+            matches!(
+                parse_tar_number(field),
+                Err(FsSafeError::InvalidArchive { .. })
+            ),
+            "{}",
+            field.escape_ascii()
+        );
+    }
+}
 
 #[test]
 fn parse_tar_number_rejects_12_byte_base256_overflow_fail_closed() {
@@ -1092,7 +1146,7 @@ fn parse_tar_number_rejects_12_byte_base256_overflow_fail_closed() {
         "expected base-256 overflow error, got: {err:?}"
     );
 
-    // 2^64 + 5 (which checked_shl(8) silently truncated to 5!) MUST fail closed.
+    // 2^64 + 5, whose low bits are a small number, MUST fail closed.
     let overflow_smuggle = [
         0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
     ];

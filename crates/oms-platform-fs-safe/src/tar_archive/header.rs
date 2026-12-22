@@ -71,7 +71,7 @@ pub(crate) fn parse_tar_number(field: &[u8]) -> Result<u64, FsSafeError> {
     if digits.is_empty() {
         return Ok(0);
     }
-    parse_number(digits, 8).ok_or_else(|| FsSafeError::InvalidArchive {
+    parse_digits(digits, 8).ok_or_else(|| FsSafeError::InvalidArchive {
         reason: format!(
             "invalid octal tar header field '{}'",
             String::from_utf8_lossy(digits)
@@ -79,8 +79,17 @@ pub(crate) fn parse_tar_number(field: &[u8]) -> Result<u64, FsSafeError> {
     })
 }
 
-pub(super) fn parse_number(text: &[u8], radix: u32) -> Option<u64> {
-    u64::from_str_radix(str::from_utf8(text).ok()?, radix).ok()
+/// A number that consists only of digits, unlike with `str::parse`, which also takes a `+`.
+pub(super) fn parse_digits(digits: &[u8], radix: u32) -> Option<u64> {
+    if digits.is_empty() {
+        return None;
+    }
+    digits.iter().try_fold(0_u64, |number, &digit| {
+        let digit = char::from(digit).to_digit(radix)?;
+        number
+            .checked_mul(u64::from(radix))?
+            .checked_add(u64::from(digit))
+    })
 }
 
 fn parse_path(block: &[u8; TAR_BLOCK_SIZE]) -> Result<String, FsSafeError> {
