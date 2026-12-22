@@ -1,14 +1,14 @@
-//! Opens one name below a directory on macOS.
+//! Opens and renames one name below a directory on macOS.
 
 #![expect(
     unsafe_code,
-    reason = "calls renameatx_np and reads the location of errno"
+    reason = "wraps renameatx_np(2) and reads the location of errno"
 )]
 
 use std::{
     ffi::CStr,
     io,
-    os::fd::{AsRawFd as _, BorrowedFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
 };
 
 use super::unix::{OpenStrategy, openat_nofollow};
@@ -27,8 +27,11 @@ pub(super) fn open_beneath(
     openat_nofollow(dir, name, flags, mode)
 }
 
-/// Renames without replacing an existing file. Returns `false` if the file system cannot do that in
-/// one step.
+/// Atomically renames `old_name` beneath `old_dir` to `new_name` beneath `new_dir`, failing with
+/// `EEXIST` if `new_name` already exists (`renameatx_np(RENAME_EXCL)`).
+///
+/// Returns `Ok(true)` if the file system handled it, `Ok(false)` if it does not support
+/// `RENAME_EXCL` and the caller should fall back safely. APFS and HFS+ support it.
 pub(super) fn rename_noreplace(
     old_dir: BorrowedFd<'_>,
     old_name: &CStr,
@@ -36,9 +39,9 @@ pub(super) fn rename_noreplace(
     new_name: &CStr,
 ) -> io::Result<bool> {
     loop {
-        // SAFETY: Both directories are open for the whole call, and both names are NUL-terminated
-        // single path components.
-        let result = unsafe {
+        // SAFETY: `old_dir` and `new_dir` are valid open directory fds; `old_name` and `new_name`
+        // are valid NUL-terminated single path components.
+        let status = unsafe {
             libc::renameatx_np(
                 old_dir.as_raw_fd(),
                 old_name.as_ptr(),
@@ -47,7 +50,7 @@ pub(super) fn rename_noreplace(
                 libc::RENAME_EXCL,
             )
         };
-        if result == 0 {
+        if status == 0 {
             return Ok(true);
         }
         let error = io::Error::last_os_error();

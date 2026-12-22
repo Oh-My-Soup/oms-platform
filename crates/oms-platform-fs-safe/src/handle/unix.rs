@@ -264,7 +264,9 @@ impl DirHandle {
                         Err(other) => return Err(other),
                     }
                 }
-                Err(error) => return Err(map_common_errno(error, new_full_path, "renameat2")),
+                Err(error) => {
+                    return Err(map_common_errno(error, new_full_path, "exclusive rename"));
+                }
             }
         }
 
