@@ -603,9 +603,12 @@ fn read_dir_fd_bounded(
             break;
         }
 
-        // SAFETY: `dirent_ptr` is non-null and points to a valid `libc::dirent`
-        // whose `d_name` field is NUL-terminated.
-        let c_name = unsafe { CStr::from_ptr((*dirent_ptr).d_name.as_ptr()) };
+        // SAFETY: `dirent_ptr` is non-null and points to an entry that stays valid until the next
+        // `readdir`. This takes only an address and makes no reference, because the memory of an
+        // entry can end before that of a whole `libc::dirent` would.
+        let name_ptr = unsafe { &raw const (*dirent_ptr).d_name };
+        // SAFETY: the name is a NUL-terminated string inside the entry, see above.
+        let c_name = unsafe { CStr::from_ptr(name_ptr.cast()) };
         let name_bytes = c_name.to_bytes();
         if name_bytes == b"." || name_bytes == b".." {
             continue;
