@@ -15,6 +15,8 @@
     reason = "wraps NtCreateFile and the calls that read and set information of a handle"
 )]
 
+mod rename;
+
 use std::{
     ffi::c_void,
     fs::{File, OpenOptions},
@@ -29,22 +31,20 @@ use std::{
     sync::OnceLock,
 };
 
-use oms_platform_user::private::OwnerOnlyDescriptor;
+use oms_platform_user::{private::OwnerOnlyDescriptor, windows::retry_while_open};
 use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
             FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0,
-            FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, FileRenameInformationEx,
-            NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
-            NtSetInformationFile,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
+            NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
         },
     },
     Win32::{
         Foundation::{
             ERROR_CANT_ACCESS_FILE, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, HANDLE,
-            OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_SUCCESS, UNICODE_STRING,
+            NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_SUCCESS, UNICODE_STRING,
         },
         Storage::FileSystem::{
             DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -71,6 +71,7 @@ use windows_sys::{
     },
 };
 
+use self::rename::rename;
 use super::StatInfo;
 use crate::{
     error::FsSafeError,
@@ -89,11 +90,6 @@ const STAT_ACCESS: FILE_ACCESS_RIGHTS = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 /// Bit of a reparse tag that says that the entry stands for another file.
 const NAME_SURROGATE: u32 = 0x2000_0000;
-
-/// Flags for `NtSetInformationFile(..., FileRenameInformationEx)`.
-const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
-const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
-const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0040;
 
 /// Tags of the special files of WSL: FIFO, character device and block device.
 const IO_REPARSE_TAG_LX_FIFO: u32 = 0x8000_0024;
@@ -325,8 +321,10 @@ impl DirHandle {
         .map_err(|error| map_error(error, full_path, "create temporary file"))
     }
 
-    /// Atomically renames `old_name` beneath this directory to `new_name` beneath `dest_dir`
-    /// using handle-relative `NtSetInformationFile(FileRenameInformationEx)` (no path joining).
+    /// Atomically renames `old_name` beneath this directory to `new_name` beneath `dest_dir`.
+    ///
+    /// Like `oms_platform_user::rename`, this tries again for up to about one second while another
+    /// program has one of the files open.
     pub(crate) fn rename_entry(
         &self,
         old_name: &str,
@@ -336,105 +334,17 @@ impl DirHandle {
         old_full_path: &str,
         new_full_path: &str,
     ) -> Result<(), FsSafeError> {
-        if new_name.contains(['\\', '/', ':', '\0']) {
-            return Err(FsSafeError::InvalidPath {
-                path: new_full_path.to_owned(),
-                reason: "rename target must be a single path component".to_owned(),
-            });
-        }
-        let handle = self
-            .open(
+        let handle = retry_while_open(|| {
+            self.open(
                 old_name,
                 DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                 FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE,
             )
-            .map_err(|error| map_error(error, old_full_path, "open for rename"))?;
-        check_long_name(&handle, old_name, old_full_path)?;
-
-        let name_units: Vec<u16> = new_name.encode_utf16().collect();
-        let name_byte_len = u32::try_from(size_of_val(name_units.as_slice())).map_err(|_| {
-            FsSafeError::InvalidPath {
-                path: new_full_path.to_owned(),
-                reason: "rename target name is too long".to_owned(),
-            }
-        })?;
-        let header_prefix = offset_of!(FILE_RENAME_INFORMATION, FileName);
-        let total_bytes = header_prefix
-            .checked_add(usize::try_from(name_byte_len).unwrap_or(usize::MAX))
-            .ok_or_else(|| FsSafeError::InvalidPath {
-                path: new_full_path.to_owned(),
-                reason: "rename buffer length overflow".to_owned(),
-            })?;
-        let total_u32 = u32::try_from(total_bytes).map_err(|_| FsSafeError::InvalidPath {
-            path: new_full_path.to_owned(),
-            reason: "rename buffer exceeds u32".to_owned(),
-        })?;
-
-        let word_count = total_bytes
-            .max(size_of::<FILE_RENAME_INFORMATION>())
-            .div_ceil(size_of::<u64>());
-        let mut buffer = vec![0_u64; word_count];
-
-        let ex_flags = FILE_RENAME_FLAG_POSIX_SEMANTICS
-            | if replace_existing {
-                FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE
-            } else {
-                0
-            };
-
-        let run_rename =
-            |buf: &mut [u64], anon: FILE_RENAME_INFORMATION_0, class| -> io::Result<()> {
-                let header = FILE_RENAME_INFORMATION {
-                    Anonymous: anon,
-                    RootDirectory: raw(&dest_dir.handle),
-                    FileNameLength: name_byte_len,
-                    FileName: [0],
-                };
-                // SAFETY: `buf` is `u64`-aligned and sized to at least `max(size_of::<FILE_RENAME_INFORMATION>(), total_bytes)`.
-                unsafe {
-                    ptr::write(buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>(), header);
-                    let name_dst = buf
-                        .as_mut_ptr()
-                        .cast::<u16>()
-                        .add(header_prefix / size_of::<u16>());
-                    ptr::copy_nonoverlapping(name_units.as_ptr(), name_dst, name_units.len());
-                }
-                let mut status_block = IO_STATUS_BLOCK::default();
-                // SAFETY: `handle` and `dest_dir.handle` stay open for the entire call, and `buf`
-                // holds a valid `FILE_RENAME_INFORMATION` payload of `total_u32` bytes.
-                let status = unsafe {
-                    NtSetInformationFile(
-                        raw(&handle),
-                        &raw mut status_block,
-                        buf.as_ptr().cast(),
-                        total_u32,
-                        class,
-                    )
-                };
-                if status == STATUS_SUCCESS {
-                    Ok(())
-                } else {
-                    // SAFETY: `RtlNtStatusToDosError` translates an NTSTATUS integer without side effects.
-                    let code = unsafe { RtlNtStatusToDosError(status) };
-                    Err(io::Error::from_raw_os_error(code.cast_signed()))
-                }
-            };
-
-        run_rename(
-            &mut buffer,
-            FILE_RENAME_INFORMATION_0 { Flags: ex_flags },
-            FileRenameInformationEx,
-        )
-        .or_else(|_| {
-            run_rename(
-                &mut buffer,
-                FILE_RENAME_INFORMATION_0 {
-                    ReplaceIfExists: replace_existing,
-                },
-                FileRenameInformation,
-            )
         })
-        .map_err(|error| map_error(error, new_full_path, "rename"))
+        .map_err(|error| map_error(error, old_full_path, "open for rename"))?;
+        check_long_name(&handle, old_name, old_full_path)?;
+        retry_while_open(|| rename(&handle, &dest_dir.handle, new_name, replace_existing))
+            .map_err(|error| map_error(error, new_full_path, "rename"))
     }
 
     /// Removes the regular file `name`, mapping OS errors into [`FsSafeError`].
@@ -860,11 +770,7 @@ fn nt_create_file(
     options: NTCREATEFILE_CREATE_OPTIONS,
     security: Option<&OwnerOnlyDescriptor>,
 ) -> io::Result<OwnedHandle> {
-    // A separator would open more than one component, and a colon a data stream.
-    if name.contains(['\\', '/', ':', '\0']) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut name: Vec<u16> = name.encode_utf16().collect();
+    let mut name = wide_component(name)?;
     let length = u16::try_from(size_of_val(name.as_slice()))
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename))?;
     let object_name = UNICODE_STRING {
@@ -902,13 +808,18 @@ fn nt_create_file(
             0,
         )
     };
-    if status != STATUS_SUCCESS {
-        // SAFETY: the function only translates a number.
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
-    }
+    check_status(status)?;
     // SAFETY: the call succeeded, so `handle` is a new handle that nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// The name of one entry in UTF-16. A separator would lead out of the directory, and a colon to a
+/// data stream.
+fn wide_component(name: &str) -> io::Result<Vec<u16>> {
+    if name.contains(['\\', '/', ':', '\0']) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(name.encode_utf16().collect())
 }
 
 /// Fills `buffer` with records of a variable length.
@@ -975,6 +886,15 @@ fn check(result: windows_sys::core::BOOL) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn check_status(status: NTSTATUS) -> io::Result<()> {
+    if status == STATUS_SUCCESS {
+        return Ok(());
+    }
+    // SAFETY: the function only translates a number.
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    Err(io::Error::from_raw_os_error(code.cast_signed()))
 }
 
 fn is_code(error: &io::Error, code: u32) -> bool {

@@ -14,8 +14,8 @@ use windows_sys::Win32::Foundation::{
 
 use crate::windows::to_wide;
 
-/// Waits between the attempts to rename, about one second in total.
-const RENAME_RETRY_DELAYS: [Duration; 7] = [
+/// Waits between the attempts to change a file that is open, about one second in total.
+const RETRY_DELAYS: [Duration; 7] = [
     Duration::from_millis(5),
     Duration::from_millis(10),
     Duration::from_millis(25),
@@ -80,16 +80,22 @@ fn is_device_name(stem: &str) -> bool {
         && matches!(number, '0'..='9' | '¹' | '²' | '³')
 }
 
-/// Retries after the errors that an open file causes. A real lack of permission also reports
-/// "access denied" and is returned after the last attempt.
 pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    for delay in RENAME_RETRY_DELAYS {
-        match fs::rename(from, to) {
+    retry_while_open(|| fs::rename(from, to))
+}
+
+/// Repeats `change` for up to about one second while it fails because another program, such as a
+/// virus scanner, has a file open. This blocks the thread.
+///
+/// A real lack of permission also reports "access denied" and is returned after the last attempt.
+pub fn retry_while_open<T>(mut change: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for delay in RETRY_DELAYS {
+        match change() {
             Err(error) if is_blocked_by_open_file(&error) => thread::sleep(delay),
             finished => return finished,
         }
     }
-    fs::rename(from, to)
+    change()
 }
 
 fn is_blocked_by_open_file(error: &io::Error) -> bool {

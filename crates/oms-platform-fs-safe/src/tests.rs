@@ -1500,3 +1500,19 @@ fn confined_write_rename_remove_atomic_and_blocks_reserved() {
         ));
     }
 }
+
+/// Windows refuses to rename with a structure that is only as long as such a name needs.
+#[test]
+fn a_name_of_one_letter_can_be_written_and_renamed() {
+    let tmp = TempTestDir::new("one-letter");
+    let root = ConfinedRoot::open(tmp.path()).unwrap();
+    root.write_file_atomic("a", b"first", false, false).unwrap();
+    root.write_file_atomic("a", b"second", false, true).unwrap();
+    root.rename_file("a", "b", false, false).unwrap();
+    assert_eq!(root.read_file_bounded("b", 10).unwrap().bytes, b"second");
+    assert!(matches!(
+        root.write_file_atomic("b", b"third", false, false),
+        Err(FsSafeError::AlreadyExists { .. })
+    ));
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}

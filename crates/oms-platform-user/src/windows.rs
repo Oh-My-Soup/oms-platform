@@ -37,7 +37,7 @@ use windows_sys::Win32::{
     },
 };
 
-pub use crate::paths::wide_path;
+pub use crate::paths::{retry_while_open, wide_path};
 
 /// Every right that lets an account change an object, its contents or its access rules.
 const WRITE_RIGHTS: u32 = GENERIC_ALL

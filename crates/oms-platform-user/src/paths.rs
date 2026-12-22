@@ -15,7 +15,7 @@ use self::unix as system;
 #[cfg(windows)]
 use self::windows as system;
 #[cfg(windows)]
-pub use self::windows::wide_path;
+pub use self::windows::{retry_while_open, wide_path};
 
 /// Resolves links like [`fs::canonicalize`], and removes the `\\?\` prefix with [`shell_path`].
 ///
