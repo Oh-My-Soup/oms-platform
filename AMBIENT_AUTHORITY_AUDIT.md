@@ -31,11 +31,11 @@ A crate without N-API is not necessarily isolated. For the 13 crates and 6 patch
 
 Each crate is assigned one of three remedies. The rest of this document uses the short names.
 
-| Remedy | What it means | Name in `oms-platform-bridge` |
-| --- | --- | --- |
-| Instance scope | Move global caches, environment reads and route tables into instance structs that are passed through capability or context handles | `InstanceScopeRefactor` |
-| Host service | Put the crate behind a broker, or a single hardware or mount manager, that the host owns and that only trusted local configuration can set up (`PrivilegedService`) | `AuditedProcessService` |
-| Confined process | Run the crate in an OS-confined child process that speaks length-prefixed Protobuf (`oms-wire`) and is never reused across authorization domains (`ConfinedNative`) | `ConfinedRpcSubprocess` |
+| Remedy | What it means |
+| --- | --- |
+| Instance scope | Move global caches, environment reads and route tables into instance structs that are passed through capability or context handles |
+| Host service | Put the crate behind a broker, or a single hardware or mount manager, that the host owns and that only trusted local configuration can set up (`PrivilegedService`) |
+| Confined process | Run the crate in an OS-confined child process that speaks length-prefixed Protobuf (`oms-wire`) and is never reused across authorization domains (`ConfinedNative`) |
 
 The confinement for a confined process is Linux Landlock, seccomp, `NO_NEW_PRIVS`, file descriptor and environment cleanup, and rlimits.
 
@@ -510,4 +510,3 @@ These crates let OMS read files and install archives without bringing the unchan
   - It validates relative paths and detects names that differ only by case.
   - It extracts `.tar.gz` archives in two passes: check everything, then write. If writing fails, it removes what it created.
   - It uses Linux `openat2(2)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`. Without `openat2`, it opens each path component with `openat(2)` and `O_NOFOLLOW`.
-- `crates/oms-platform-bridge` re-exports `oms-platform-fs-safe` and holds this audit's crate and patch lists as Rust constants.

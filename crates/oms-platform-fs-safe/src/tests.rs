@@ -20,12 +20,12 @@ use crate::{
     validate_relative_path,
 };
 
-struct TempTestDir {
+pub(crate) struct TempTestDir {
     path: PathBuf,
 }
 
 impl TempTestDir {
-    fn new(prefix: &str) -> Self {
+    pub(crate) fn new(prefix: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -35,7 +35,7 @@ impl TempTestDir {
         Self { path }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

@@ -1,15 +1,21 @@
 # oms-platform
 
-Shared file system crates for [OMS](https://github.com/Oh-My-Soup/oms-next). They let other OMS repos read files and unpack archives without leaving a chosen directory.
+Shared Linux crates for [OMS](https://github.com/Oh-My-Soup/oms-next). One reads files and unpacks archives without leaving a chosen directory, the other runs programs in a sandbox and stops them.
 
 ## Crates
 
 | Crate | What it does | Used by |
 | --- | --- | --- |
-| `oms-platform-fs-safe` | Reads files and lists directories below one open root directory, and extracts `.tar.gz` archives into one | `oms-store` and `oms-security-runtime` in [oms-engine](https://github.com/Oh-My-Soup/oms-engine), and the tests in [oms-tool-files](https://github.com/Oh-My-Soup/oms-tool-files) |
-| `oms-platform-bridge` | Re-exports `oms-platform-fs-safe` and lists the audited [oh-my-soup](https://github.com/Oh-My-Soup/oh-my-soup) crates as Rust constants | No other OMS repo yet |
+| `oms-platform-fs-safe` | Reads files and lists directories below one open root directory, extracts `.tar.gz` archives into one, and checks that a path stays inside a workspace | `oms-store` and `oms-security-runtime` in [oms-engine](https://github.com/Oh-My-Soup/oms-engine), and the tests in [oms-tool-files](https://github.com/Oh-My-Soup/oms-tool-files) |
+| `oms-confinement` | Runs a program under Landlock, seccomp and resource limits, or only with a clean environment, captures its output up to a limit, and stops its whole process group | `oms-runtime` and `oms-store` in `oms-engine`, and the tool repos |
 
 `oms-platform-fs-safe` rejects symlinks and paths that leave the root. It uses Linux `openat2`, and falls back to `openat` with `O_NOFOLLOW` on kernels without it. Archives are checked in full before any file is written.
+
+`WorkspaceBoundary` in the same crate only checks a path and does not open it. It allows symlinks whose target is inside the workspace. A symlink that changes after the check is not noticed.
+
+`oms-confinement` does not start a sandboxed program if the kernel lacks Landlock or seccomp. On kernels with a Landlock ABI below 6 (before Linux 6.12), it cannot stop a sandboxed program from sending signals to other processes of the same user.
+
+A timeout, a cancellation or a revocation kills the whole process group. After a normal exit, dropping a sandboxed child also kills the background processes it left, while those of a program started with `spawn_clean_env` keep running. That function has no sandbox.
 
 ## Audit
 
