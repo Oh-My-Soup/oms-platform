@@ -24,6 +24,17 @@ pub(super) fn open_beneath(
     openat_nofollow(dir, name, flags, mode)
 }
 
+/// Signals fallback to `fstatat` + `renameat` on macOS (macOS `renameatx_np` is optional across
+/// filesystems).
+pub(super) fn rename_noreplace(
+    _old_dir: BorrowedFd<'_>,
+    _old_name: &CStr,
+    _new_dir: BorrowedFd<'_>,
+    _new_name: &CStr,
+) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// The calling thread's `errno`.
 pub(super) fn errno_location() -> *mut libc::c_int {
     // SAFETY: `__error()` has no preconditions.

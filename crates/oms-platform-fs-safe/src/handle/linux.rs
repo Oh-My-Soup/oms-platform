@@ -90,6 +90,50 @@ fn openat2(
     }
 }
 
+/// Linux `<linux/fs.h>` `RENAME_NOREPLACE` flag for `renameat2(2)`.
+const RENAME_NOREPLACE: libc::c_uint = 1;
+
+/// Atomically renames `old_name` beneath `old_dir` to `new_name` beneath `new_dir`, failing with
+/// `EEXIST` if `new_name` already exists (`renameat2(RENAME_NOREPLACE)`).
+///
+/// Returns `Ok(true)` if the kernel handled `renameat2`, `Ok(false)` if the kernel or filesystem
+/// does not support `RENAME_NOREPLACE` and the caller should fall back safely.
+pub(super) fn rename_noreplace(
+    old_dir: BorrowedFd<'_>,
+    old_name: &CStr,
+    new_dir: BorrowedFd<'_>,
+    new_name: &CStr,
+) -> io::Result<bool> {
+    loop {
+        // SAFETY: `old_dir` and `new_dir` are valid open directory fds; `old_name` and `new_name`
+        // are valid NUL-terminated single path components.
+        let raw_res = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                old_dir.as_raw_fd(),
+                old_name.as_ptr(),
+                new_dir.as_raw_fd(),
+                new_name.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if raw_res == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        ) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+}
+
 /// The calling thread's `errno`.
 pub(super) fn errno_location() -> *mut libc::c_int {
     // SAFETY: `__errno_location()` has no preconditions.

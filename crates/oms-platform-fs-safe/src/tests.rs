@@ -1289,3 +1289,135 @@ fn inspect_tar_gz_entries_bounded_rejects_bombs_and_huge_pax_headers_before_oom(
         Err(FsSafeError::UnsupportedEntryType { ref kind, .. }) if kind == "symlink"
     ));
 }
+
+#[test]
+fn confined_write_rename_remove_atomic_and_blocks_reserved() {
+    let modes: &[bool] = if cfg!(unix) { &[false, true] } else { &[false] };
+    for &use_fallback in modes {
+        let tmp = TempTestDir::new("confined-write-ops");
+        let work = tmp.path().join("work");
+        fs::create_dir(&work).unwrap();
+
+        #[cfg(unix)]
+        let root = if use_fallback {
+            ConfinedRoot::open_with_fallback(&work).unwrap()
+        } else {
+            ConfinedRoot::open(&work).unwrap()
+        };
+        #[cfg(not(unix))]
+        let root = {
+            let _ = use_fallback;
+            ConfinedRoot::open(&work).unwrap()
+        };
+
+        // 1. Atomic write with create_parents + exclusive create check + overwrite
+        root.write_file_atomic("nested/dir/hello.sh", b"#!/bin/sh\necho v1\n", true, false)
+            .expect("initial create must succeed");
+
+        #[cfg(unix)]
+        fs::set_permissions(
+            work.join("nested/dir/hello.sh"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        let err = root
+            .write_file_atomic("nested/dir/hello.sh", b"nope", false, false)
+            .unwrap_err();
+        assert!(matches!(err, FsSafeError::AlreadyExists { .. }));
+
+        root.write_file_atomic("nested/dir/hello.sh", b"#!/bin/sh\necho v2\n", false, true)
+            .expect("atomic overwrite must succeed");
+        let read_back = root.read_file_bounded("nested/dir/hello.sh", 1024).unwrap();
+        assert_eq!(read_back.bytes, b"#!/bin/sh\necho v2\n");
+
+        #[cfg(unix)]
+        {
+            let mode = fs::symlink_metadata(work.join("nested/dir/hello.sh"))
+                .unwrap()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // No leftover temporary files
+        let dir_entries: Vec<String> = fs::read_dir(work.join("nested/dir"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec!["hello.sh".to_owned()]);
+
+        // 2. Unix symlink targets and symlink parent dirs are blocked on write/rename/remove
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), work.join("link_file")).unwrap();
+            std::os::unix::fs::symlink(&outside, work.join("link_dir")).unwrap();
+
+            assert!(matches!(
+                root.write_file_atomic("link_file", b"pwn", false, true),
+                Err(FsSafeError::SymlinkBlocked { .. })
+            ));
+            assert!(matches!(
+                root.write_file_atomic("link_dir/escape.txt", b"pwn", true, true),
+                Err(FsSafeError::SymlinkBlocked { .. })
+            ));
+            assert!(matches!(
+                root.remove_file("link_file"),
+                Err(FsSafeError::SymlinkBlocked { .. })
+            ));
+            assert!(matches!(
+                root.rename_file("nested/dir/hello.sh", "link_file", false, true),
+                Err(FsSafeError::SymlinkBlocked { .. })
+            ));
+            assert!(matches!(
+                root.rename_file("link_file", "stolen.txt", false, true),
+                Err(FsSafeError::SymlinkBlocked { .. })
+            ));
+            assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"top-secret");
+        }
+
+        // 3. Reserved metadata paths (.git, .oms, .oms-*) are blocked; .gitignore works
+        assert!(matches!(
+            root.write_file_atomic(".git/hooks/pre-commit", b"#!/bin/sh", true, true),
+            Err(FsSafeError::ReservedMetadataPath { .. })
+        ));
+        assert!(matches!(
+            root.write_file_atomic(".oms-grants.sqlite", b"bad", false, true),
+            Err(FsSafeError::ReservedMetadataPath { .. })
+        ));
+        root.write_file_atomic(".gitignore", b"target/\n", false, true)
+            .expect(".gitignore must be writable");
+
+        // 4. Atomic rename with noreplace + remove
+        root.write_file_atomic("other.txt", b"existing", false, false)
+            .unwrap();
+        assert!(matches!(
+            root.rename_file("nested/dir/hello.sh", "other.txt", false, false),
+            Err(FsSafeError::AlreadyExists { .. })
+        ));
+        root.rename_file("nested/dir/hello.sh", "moved/script.sh", true, false)
+            .expect("rename with create_parents must succeed");
+        assert!(matches!(
+            root.read_file_bounded("nested/dir/hello.sh", 64),
+            Err(FsSafeError::NotFound { .. })
+        ));
+        assert_eq!(
+            root.read_file_bounded("moved/script.sh", 64).unwrap().bytes,
+            b"#!/bin/sh\necho v2\n"
+        );
+
+        assert!(matches!(
+            root.remove_file("moved"),
+            Err(FsSafeError::NotARegularFile { .. })
+        ));
+        root.remove_file("moved/script.sh")
+            .expect("remove_file on regular file must succeed");
+        assert!(matches!(
+            root.read_file_bounded("moved/script.sh", 64),
+            Err(FsSafeError::NotFound { .. })
+        ));
+    }
+}

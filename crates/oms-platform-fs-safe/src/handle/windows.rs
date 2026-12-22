@@ -35,8 +35,10 @@ use windows_sys::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
             FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
-            NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
+            FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0,
+            FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, FileRenameInformationEx,
+            NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
+            NtSetInformationFile,
         },
     },
     Win32::{
@@ -87,6 +89,11 @@ const STAT_ACCESS: FILE_ACCESS_RIGHTS = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 /// Bit of a reparse tag that says that the entry stands for another file.
 const NAME_SURROGATE: u32 = 0x2000_0000;
+
+/// Flags for `NtSetInformationFile(..., FileRenameInformationEx)`.
+const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+const FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0040;
 
 /// Tags of the special files of WSL: FIFO, character device and block device.
 const IO_REPARSE_TAG_LX_FIFO: u32 = 0x8000_0024;
@@ -277,6 +284,173 @@ impl DirHandle {
         named_streams(handle).map_err(|error| map_error(error, full_path, "list streams"))
     }
 
+    /// Creates and opens the directory `name` for workspace writes, inheriting the parent ACL.
+    pub(crate) fn create_dir_workspace(
+        &self,
+        name: &str,
+        full_path: &str,
+    ) -> Result<Self, FsSafeError> {
+        nt_create_file(
+            &self.handle,
+            name,
+            DIRECTORY_ACCESS,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            None,
+        )
+        .map(|handle| Self { handle })
+        .map_err(|error| map_error(error, full_path, "create directory"))
+    }
+
+    /// Creates a unique sibling temporary file (`FILE_CREATE`) for atomic workspace writes.
+    pub(crate) fn create_temp_file_for_write(
+        &self,
+        name: &str,
+        _unix_mode: Option<u32>,
+        full_path: &str,
+    ) -> Result<File, FsSafeError> {
+        nt_create_file(
+            &self.handle,
+            name,
+            FILE_GENERIC_WRITE | DELETE,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            None,
+        )
+        .map(File::from)
+        .map_err(|error| map_error(error, full_path, "create temporary file"))
+    }
+
+    /// Atomically renames `old_name` beneath this directory to `new_name` beneath `dest_dir`
+    /// using handle-relative `NtSetInformationFile(FileRenameInformationEx)` (no path joining).
+    pub(crate) fn rename_entry(
+        &self,
+        old_name: &str,
+        dest_dir: &Self,
+        new_name: &str,
+        replace_existing: bool,
+        old_full_path: &str,
+        new_full_path: &str,
+    ) -> Result<(), FsSafeError> {
+        if new_name.contains(['\\', '/', ':', '\0']) {
+            return Err(FsSafeError::InvalidPath {
+                path: new_full_path.to_owned(),
+                reason: "rename target must be a single path component".to_owned(),
+            });
+        }
+        let handle = self
+            .open(
+                old_name,
+                DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE,
+            )
+            .map_err(|error| map_error(error, old_full_path, "open for rename"))?;
+        check_long_name(&handle, old_name, old_full_path)?;
+
+        let name_units: Vec<u16> = new_name.encode_utf16().collect();
+        let name_byte_len = u32::try_from(size_of_val(name_units.as_slice())).map_err(|_| {
+            FsSafeError::InvalidPath {
+                path: new_full_path.to_owned(),
+                reason: "rename target name is too long".to_owned(),
+            }
+        })?;
+        let header_prefix = offset_of!(FILE_RENAME_INFORMATION, FileName);
+        let total_bytes = header_prefix
+            .checked_add(usize::try_from(name_byte_len).unwrap_or(usize::MAX))
+            .ok_or_else(|| FsSafeError::InvalidPath {
+                path: new_full_path.to_owned(),
+                reason: "rename buffer length overflow".to_owned(),
+            })?;
+        let total_u32 = u32::try_from(total_bytes).map_err(|_| FsSafeError::InvalidPath {
+            path: new_full_path.to_owned(),
+            reason: "rename buffer exceeds u32".to_owned(),
+        })?;
+
+        let word_count = total_bytes
+            .max(size_of::<FILE_RENAME_INFORMATION>())
+            .div_ceil(size_of::<u64>());
+        let mut buffer = vec![0_u64; word_count];
+
+        let ex_flags = FILE_RENAME_FLAG_POSIX_SEMANTICS
+            | if replace_existing {
+                FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE
+            } else {
+                0
+            };
+
+        let run_rename =
+            |buf: &mut [u64], anon: FILE_RENAME_INFORMATION_0, class| -> io::Result<()> {
+                let header = FILE_RENAME_INFORMATION {
+                    Anonymous: anon,
+                    RootDirectory: raw(&dest_dir.handle),
+                    FileNameLength: name_byte_len,
+                    FileName: [0],
+                };
+                // SAFETY: `buf` is `u64`-aligned and sized to at least `max(size_of::<FILE_RENAME_INFORMATION>(), total_bytes)`.
+                unsafe {
+                    ptr::write(buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>(), header);
+                    let name_dst = buf
+                        .as_mut_ptr()
+                        .cast::<u8>()
+                        .add(header_prefix)
+                        .cast::<u16>();
+                    ptr::copy_nonoverlapping(name_units.as_ptr(), name_dst, name_units.len());
+                }
+                let mut status_block = IO_STATUS_BLOCK::default();
+                // SAFETY: `handle` and `dest_dir.handle` stay open for the entire call, and `buf`
+                // holds a valid `FILE_RENAME_INFORMATION` payload of `total_u32` bytes.
+                let status = unsafe {
+                    NtSetInformationFile(
+                        raw(&handle),
+                        &raw mut status_block,
+                        buf.as_ptr().cast(),
+                        total_u32,
+                        class,
+                    )
+                };
+                if status == STATUS_SUCCESS {
+                    Ok(())
+                } else {
+                    // SAFETY: `RtlNtStatusToDosError` translates an NTSTATUS integer without side effects.
+                    let code = unsafe { RtlNtStatusToDosError(status) };
+                    Err(io::Error::from_raw_os_error(code.cast_signed()))
+                }
+            };
+
+        run_rename(
+            &mut buffer,
+            FILE_RENAME_INFORMATION_0 { Flags: ex_flags },
+            FileRenameInformationEx,
+        )
+        .or_else(|_| {
+            run_rename(
+                &mut buffer,
+                FILE_RENAME_INFORMATION_0 {
+                    ReplaceIfExists: replace_existing,
+                },
+                FileRenameInformation,
+            )
+        })
+        .map_err(|error| map_error(error, new_full_path, "rename"))
+    }
+
+    /// Removes the regular file `name`, mapping OS errors into [`FsSafeError`].
+    pub(crate) fn remove_file_checked(
+        &self,
+        name: &str,
+        full_path: &str,
+    ) -> Result<(), FsSafeError> {
+        self.remove(name, false)
+            .map_err(|error| map_error(error, full_path, "remove file"))
+    }
+
+    /// No-op on Windows (NTFS metadata operations are journaled by the filesystem).
+    #[expect(
+        clippy::unused_self,
+        reason = "Unix calls fsync on the directory handle"
+    )]
+    pub(crate) fn sync_dir_best_effort(&self) {}
+
     /// Removes the file or the empty directory `name`.
     pub(crate) fn remove(&self, name: &str, is_dir: bool) -> io::Result<()> {
         let kind = if is_dir {
@@ -406,6 +580,7 @@ fn resolve_reparse_point(
                 kind: EntryKind::Other,
                 kind_label: "special",
                 size_bytes: 0,
+                unix_mode: None,
             };
             return Ok((entry, other));
         }
@@ -441,6 +616,7 @@ fn stat_info(
         kind,
         kind_label,
         size_bytes,
+        unix_mode: None,
     })
 }
 

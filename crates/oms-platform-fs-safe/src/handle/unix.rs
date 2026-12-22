@@ -28,10 +28,14 @@ use crate::{
     root::{DirEntryInfo, EntryKind},
 };
 
-/// Mode of every directory and executable file that this crate creates.
+/// Mode of every directory and executable file that archive extraction creates.
 const PRIVATE_DIR_MODE: libc::mode_t = 0o700;
-/// Mode of every other file that this crate creates.
+/// Mode of every other file that archive extraction creates.
 const PRIVATE_FILE_MODE: libc::mode_t = 0o600;
+/// Default mode of new workspace directories created on demand by `write_file_atomic` / `rename_file`.
+const WORKSPACE_DIR_MODE: libc::mode_t = 0o755;
+/// Default mode of new workspace files created by `write_file_atomic`.
+const WORKSPACE_FILE_MODE: libc::mode_t = 0o644;
 
 /// Which system call opens a name. macOS has one way only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +204,106 @@ impl DirHandle {
         _full_path: &str,
     ) -> Result<Vec<String>, FsSafeError> {
         Ok(Vec::new())
+    }
+
+    /// Creates and opens the directory `name` for workspace writes (`0o755`).
+    pub(crate) fn create_dir_workspace(
+        &self,
+        name: &str,
+        full_path: &str,
+    ) -> Result<Self, FsSafeError> {
+        mkdir_component_confined(self.fd.as_fd(), name, WORKSPACE_DIR_MODE, full_path)?;
+        self.open_dir(name, full_path)
+    }
+
+    /// Creates a unique sibling temporary file (`O_CREAT | O_EXCL | O_NOFOLLOW`) for atomic
+    /// workspace writes and applies `unix_mode` (or `0o644` when creating a new file).
+    pub(crate) fn create_temp_file_for_write(
+        &self,
+        name: &str,
+        unix_mode: Option<u32>,
+        full_path: &str,
+    ) -> Result<File, FsSafeError> {
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+        let fd = self.open(name, flags, PRIVATE_FILE_MODE, full_path)?;
+        let target_mode = unix_mode.map_or(WORKSPACE_FILE_MODE, |bits| {
+            libc::mode_t::try_from(bits & 0o777).unwrap_or(WORKSPACE_FILE_MODE)
+        });
+        if let Err(error) = fchmod_fd(fd.as_fd(), target_mode, full_path) {
+            self.discard(name, false);
+            return Err(error);
+        }
+        Ok(File::from(fd))
+    }
+
+    /// Atomically renames `old_name` beneath this directory to `new_name` beneath `dest_dir`
+    /// without following symlinks.
+    pub(crate) fn rename_entry(
+        &self,
+        old_name: &str,
+        dest_dir: &Self,
+        new_name: &str,
+        replace_existing: bool,
+        old_full_path: &str,
+        new_full_path: &str,
+    ) -> Result<(), FsSafeError> {
+        let c_old = component_to_cstring(old_name, old_full_path)?;
+        let c_new = component_to_cstring(new_name, new_full_path)?;
+
+        if !replace_existing {
+            match system::rename_noreplace(self.fd.as_fd(), &c_old, dest_dir.fd.as_fd(), &c_new) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    match fstatat_cstr_nofollow(dest_dir.fd.as_fd(), &c_new, new_full_path) {
+                        Ok(_) => {
+                            return Err(FsSafeError::AlreadyExists {
+                                path: new_full_path.to_owned(),
+                            });
+                        }
+                        Err(FsSafeError::NotFound { .. }) => {}
+                        Err(other) => return Err(other),
+                    }
+                }
+                Err(error) => return Err(map_common_errno(error, new_full_path, "renameat2")),
+            }
+        }
+
+        let rc = retry_eintr(|| {
+            // SAFETY: `self.fd` and `dest_dir.fd` are valid open directory fds; `c_old` and
+            // `c_new` are valid NUL-terminated single path components.
+            unsafe {
+                libc::renameat(
+                    self.fd.as_raw_fd(),
+                    c_old.as_ptr(),
+                    dest_dir.fd.as_raw_fd(),
+                    c_new.as_ptr(),
+                )
+            }
+        });
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            Err(map_common_errno(err, new_full_path, "renameat"))
+        }
+    }
+
+    /// Unlinks the regular file `name`, mapping OS errors into [`FsSafeError`].
+    pub(crate) fn remove_file_checked(
+        &self,
+        name: &str,
+        full_path: &str,
+    ) -> Result<(), FsSafeError> {
+        self.remove(name, false)
+            .map_err(|err| map_common_errno(err, full_path, "unlinkat"))
+    }
+
+    /// Best-effort `fsync(2)` on this open directory descriptor.
+    pub(crate) fn sync_dir_best_effort(&self) {
+        let _ = retry_eintr(|| {
+            // SAFETY: `self.fd` is a valid open directory descriptor.
+            unsafe { libc::fsync(self.fd.as_raw_fd()) }
+        });
     }
 
     /// Removes the file or the empty directory `name`.
@@ -543,10 +647,16 @@ fn classify_stat(st: &libc::stat) -> StatInfo {
         libc::S_IFSOCK => (EntryKind::Other, "socket"),
         _ => (EntryKind::Other, "special"),
     };
+    #[allow(
+        clippy::useless_conversion,
+        reason = "libc::mode_t is u16 on macOS and u32 on Linux"
+    )]
+    let unix_mode = Some(u32::from(st.st_mode));
     StatInfo {
         kind,
         kind_label,
         size_bytes: u64::try_from(st.st_size).unwrap_or(0),
+        unix_mode,
     }
 }
 
@@ -638,6 +748,10 @@ fn map_common_errno(err: io::Error, path: &str, context: &str) -> FsSafeError {
         },
         Some(libc::ENOTDIR) => FsSafeError::NotADirectory {
             path: path.to_owned(),
+        },
+        Some(libc::EISDIR) => FsSafeError::NotARegularFile {
+            path: path.to_owned(),
+            kind: "directory".to_owned(),
         },
         Some(libc::ELOOP) => FsSafeError::SymlinkBlocked {
             path: path.to_owned(),

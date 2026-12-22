@@ -33,10 +33,11 @@ pub(crate) use windows::DirHandle;
 
 use crate::root::EntryKind;
 
-/// Kind and size of an entry, without following a link.
+/// Kind, size, and optional Unix permission bits of an entry, without following a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StatInfo {
     pub(crate) kind: EntryKind,
     pub(crate) kind_label: &'static str,
     pub(crate) size_bytes: u64,
+    pub(crate) unix_mode: Option<u32>,
 }

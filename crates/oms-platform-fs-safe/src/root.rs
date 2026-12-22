@@ -1,6 +1,49 @@
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
-use crate::{error::FsSafeError, handle::DirHandle, path::validate_relative_path};
+use crate::{
+    error::FsSafeError,
+    handle::DirHandle,
+    path::{is_reserved_metadata_component, validate_relative_path},
+};
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileCleanupGuard<'a> {
+    dir: &'a DirHandle,
+    name: String,
+    armed: bool,
+}
+
+impl<'a> TempFileCleanupGuard<'a> {
+    const fn new(dir: &'a DirHandle, name: String) -> Self {
+        Self {
+            dir,
+            name,
+            armed: true,
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort temporary file cleanup on drop"
+            )]
+            let _ = self.dir.remove(&self.name, false);
+        }
+    }
+}
 
 /// Result of a bounded regular-file read beneath a [`ConfinedRoot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +233,225 @@ impl ConfinedRoot {
             .alternate_streams(Some(&leaf), rel)
     }
 
+    /// Atomically writes `content` to a regular file at `rel` strictly beneath this root.
+    ///
+    /// Works identically across Linux, macOS, and Windows:
+    /// - Lexically validates `rel` and rejects reserved metadata components (`.git`, `.oms`, `.oms-*`).
+    /// - Resolves (and optionally creates when `create_parents` is `true`) parent directories one
+    ///   component at a time relative to the held [`DirHandle`] without following links.
+    /// - Rejects symlinks, directories, FIFOs, and special files at `rel`.
+    /// - Writes to a freshly created exclusive sibling temporary file, calls `sync_all()`,
+    ///   preserves regular Unix permission bits (`mode & 0o777`) when overwriting an existing file,
+    ///   and atomically renames it into place. Unlinks the temporary file on any prior error.
+    pub fn write_file_atomic(
+        &self,
+        rel: &str,
+        content: &[u8],
+        create_parents: bool,
+        overwrite: bool,
+    ) -> Result<(), FsSafeError> {
+        let components = validate_relative_path(rel)?;
+        reject_reserved_components(&components, rel)?;
+        let (leaf, parents) = components.split_last().ok_or_else(|| empty_path(rel))?;
+
+        let parent_dir = if parents.is_empty() {
+            None
+        } else {
+            Some(self.traverse_or_create_dirs(parents, rel, create_parents)?)
+        };
+        let parent_ref = parent_dir.as_ref().unwrap_or(&self.directory);
+
+        let existing_unix_mode = match parent_ref.stat(leaf, rel) {
+            Ok(existing) => {
+                if existing.kind == EntryKind::Symlink {
+                    return Err(FsSafeError::SymlinkBlocked {
+                        path: rel.to_owned(),
+                    });
+                }
+                if existing.kind != EntryKind::File {
+                    return Err(FsSafeError::NotARegularFile {
+                        path: rel.to_owned(),
+                        kind: existing.kind_label.to_owned(),
+                    });
+                }
+                if !overwrite {
+                    return Err(FsSafeError::AlreadyExists {
+                        path: rel.to_owned(),
+                    });
+                }
+                existing.unix_mode
+            }
+            Err(FsSafeError::NotFound { .. }) => None,
+            Err(other) => return Err(other),
+        };
+
+        let pid = std::process::id();
+        let mut created: Option<(String, File)> = None;
+        for _ in 0..32 {
+            let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            // Must not start with `.oms-` (reserved host metadata prefix).
+            let tmp_name = format!(".tmp-write-{pid}-{seq}.part");
+            match parent_ref.create_temp_file_for_write(&tmp_name, existing_unix_mode, rel) {
+                Ok(file) => {
+                    created = Some((tmp_name, file));
+                    break;
+                }
+                Err(FsSafeError::AlreadyExists { .. }) => {}
+                Err(other) => return Err(other),
+            }
+        }
+        let (tmp_name, mut tmp_file) = created.ok_or_else(|| FsSafeError::Io {
+            context: format!("allocate temporary file for '{rel}'"),
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exhausted temporary filename attempts",
+            ),
+        })?;
+
+        let mut cleanup = TempFileCleanupGuard::new(parent_ref, tmp_name.clone());
+        tmp_file
+            .write_all(content)
+            .map_err(|source| FsSafeError::Io {
+                context: format!("write temporary file for '{rel}'"),
+                source,
+            })?;
+        tmp_file.sync_all().map_err(|source| FsSafeError::Io {
+            context: format!("sync temporary file for '{rel}'"),
+            source,
+        })?;
+        drop(tmp_file);
+
+        parent_ref.rename_entry(&tmp_name, parent_ref, leaf, overwrite, rel, rel)?;
+        cleanup.disarm();
+        parent_ref.sync_dir_best_effort();
+        Ok(())
+    }
+
+    /// Removes a regular file at `rel` strictly beneath this root.
+    ///
+    /// Rejects symlinks, directories, special files, and reserved metadata paths.
+    pub fn remove_file(&self, rel: &str) -> Result<(), FsSafeError> {
+        let components = validate_relative_path(rel)?;
+        reject_reserved_components(&components, rel)?;
+        let (leaf, parents) = components.split_last().ok_or_else(|| empty_path(rel))?;
+
+        let parent_dir = if parents.is_empty() {
+            None
+        } else {
+            Some(self.traverse_dirs(parents, rel)?)
+        };
+        let parent_ref = parent_dir.as_ref().unwrap_or(&self.directory);
+
+        let existing = parent_ref.stat(leaf, rel)?;
+        if existing.kind == EntryKind::Symlink {
+            return Err(FsSafeError::SymlinkBlocked {
+                path: rel.to_owned(),
+            });
+        }
+        if existing.kind != EntryKind::File {
+            return Err(FsSafeError::NotARegularFile {
+                path: rel.to_owned(),
+                kind: existing.kind_label.to_owned(),
+            });
+        }
+
+        parent_ref.remove_file_checked(leaf, rel)?;
+        parent_ref.sync_dir_best_effort();
+        Ok(())
+    }
+
+    /// Atomically renames/moves a regular file from `from_rel` to `to_rel` strictly beneath this
+    /// root.
+    ///
+    /// Rejects symlinks, directories, special files, and reserved metadata paths at both source
+    /// and destination. When `overwrite` is `false`, fails with [`FsSafeError::AlreadyExists`] if
+    /// `to_rel` exists.
+    pub fn rename_file(
+        &self,
+        from_rel: &str,
+        to_rel: &str,
+        create_parents: bool,
+        overwrite: bool,
+    ) -> Result<(), FsSafeError> {
+        let from_components = validate_relative_path(from_rel)?;
+        let to_components = validate_relative_path(to_rel)?;
+        reject_reserved_components(&from_components, from_rel)?;
+        reject_reserved_components(&to_components, to_rel)?;
+
+        let (from_leaf, from_parents) = from_components
+            .split_last()
+            .ok_or_else(|| empty_path(from_rel))?;
+        let (to_leaf, to_parents) = to_components
+            .split_last()
+            .ok_or_else(|| empty_path(to_rel))?;
+
+        let from_parent_dir = if from_parents.is_empty() {
+            None
+        } else {
+            Some(self.traverse_dirs(from_parents, from_rel)?)
+        };
+        let from_parent_ref = from_parent_dir.as_ref().unwrap_or(&self.directory);
+
+        let src_stat = from_parent_ref.stat(from_leaf, from_rel)?;
+        if src_stat.kind == EntryKind::Symlink {
+            return Err(FsSafeError::SymlinkBlocked {
+                path: from_rel.to_owned(),
+            });
+        }
+        if src_stat.kind != EntryKind::File {
+            return Err(FsSafeError::NotARegularFile {
+                path: from_rel.to_owned(),
+                kind: src_stat.kind_label.to_owned(),
+            });
+        }
+
+        if from_components == to_components {
+            return Ok(());
+        }
+
+        let to_parent_dir = if to_parents.is_empty() {
+            None
+        } else {
+            Some(self.traverse_or_create_dirs(to_parents, to_rel, create_parents)?)
+        };
+        let to_parent_ref = to_parent_dir.as_ref().unwrap_or(&self.directory);
+
+        match to_parent_ref.stat(to_leaf, to_rel) {
+            Ok(dst_stat) => {
+                if dst_stat.kind == EntryKind::Symlink {
+                    return Err(FsSafeError::SymlinkBlocked {
+                        path: to_rel.to_owned(),
+                    });
+                }
+                if dst_stat.kind != EntryKind::File {
+                    return Err(FsSafeError::NotARegularFile {
+                        path: to_rel.to_owned(),
+                        kind: dst_stat.kind_label.to_owned(),
+                    });
+                }
+                if !overwrite {
+                    return Err(FsSafeError::AlreadyExists {
+                        path: to_rel.to_owned(),
+                    });
+                }
+            }
+            Err(FsSafeError::NotFound { .. }) => {}
+            Err(other) => return Err(other),
+        }
+
+        from_parent_ref.rename_entry(
+            from_leaf,
+            to_parent_ref,
+            to_leaf,
+            overwrite,
+            from_rel,
+            to_rel,
+        )?;
+        to_parent_ref.sync_dir_best_effort();
+        from_parent_ref.sync_dir_best_effort();
+        Ok(())
+    }
+
     fn open_file_readonly_with_stat(&self, rel: &str) -> Result<(File, u64), FsSafeError> {
         let (parent, leaf) = self.open_parent(rel)?;
         parent
@@ -222,6 +484,47 @@ impl ConfinedRoot {
         }
         current.ok_or_else(|| empty_path(full_path))
     }
+
+    fn traverse_or_create_dirs(
+        &self,
+        components: &[String],
+        full_path: &str,
+        create_parents: bool,
+    ) -> Result<DirHandle, FsSafeError> {
+        if !create_parents {
+            return self.traverse_dirs(components, full_path);
+        }
+        let mut current: Option<DirHandle> = None;
+        for component in components {
+            let parent = current.as_ref().unwrap_or(&self.directory);
+            let next = match parent.open_dir(component, full_path) {
+                Ok(dir) => dir,
+                Err(FsSafeError::NotFound { .. }) => {
+                    match parent.create_dir_workspace(component, full_path) {
+                        Ok(dir) => dir,
+                        Err(FsSafeError::AlreadyExists { .. }) => {
+                            parent.open_dir(component, full_path)?
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+                Err(other) => return Err(other),
+            };
+            current = Some(next);
+        }
+        current.ok_or_else(|| empty_path(full_path))
+    }
+}
+
+fn reject_reserved_components(components: &[String], full_path: &str) -> Result<(), FsSafeError> {
+    for component in components {
+        if is_reserved_metadata_component(component) {
+            return Err(FsSafeError::ReservedMetadataPath {
+                path: full_path.to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn empty_path(path: &str) -> FsSafeError {
