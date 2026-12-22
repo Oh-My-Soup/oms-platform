@@ -12,6 +12,10 @@ pub(super) const BPF_RET_K: u16 = 0x06;
 
 const BPF_MAXINSNS: usize = 4096;
 
+/// Operand of a comparison with the pid of the confined process until that pid is known.
+/// No process has this pid.
+const UNKNOWN_PID: u32 = 0;
+
 /// Binary representation of Linux `struct sock_filter`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +32,16 @@ pub(super) enum Label {
     SkipSocketpair,
     SkipPrctl,
     SkipPrlimit,
+    SkipSocket,
+    SkipIoctl,
+    SkipOpen,
+    SkipOpenat,
+    OpenFlags,
+    OpenForWriting,
+    SkipKill,
+    SkipFcntl,
+    OwnPid,
+    SkipOwnPid,
     Allow,
     Eperm,
     Enosys,
@@ -52,38 +66,30 @@ pub(super) enum JumpTarget {
     Label(Label),
 }
 
+/// A finished filter program.
+pub(super) struct BpfProgram {
+    pub(super) insns: Vec<SockFilter>,
+    /// Positions of the instructions that compare with the pid of the confined process.
+    pub(super) own_pid_checks: Vec<usize>,
+}
+
 pub(super) struct BpfBuilder {
     insns: Vec<PendingInsn>,
-    labels: [Option<usize>; 8],
+    labels: Vec<(Label, usize)>,
+    own_pid_checks: Vec<usize>,
 }
 
 impl BpfBuilder {
     pub(super) fn new() -> Self {
         Self {
-            insns: Vec::with_capacity(128),
-            labels: [None; 8],
+            insns: Vec::with_capacity(192),
+            labels: Vec::new(),
+            own_pid_checks: Vec::new(),
         }
     }
 
-    fn label_idx(label: Label) -> usize {
-        match label {
-            Label::SkipClone => 0,
-            Label::SkipSocketpair => 1,
-            Label::SkipPrctl => 2,
-            Label::SkipPrlimit => 3,
-            Label::Allow => 4,
-            Label::Eperm => 5,
-            Label::Enosys => 6,
-            Label::Kill => 7,
-        }
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "label_idx returns 0 to 7 and labels has 8 entries"
-    )]
     pub(super) fn bind(&mut self, label: Label) {
-        self.labels[Self::label_idx(label)] = Some(self.insns.len());
+        self.labels.push((label, self.insns.len()));
     }
 
     pub(super) fn ld_abs(&mut self, offset: u32) {
@@ -113,6 +119,12 @@ impl BpfBuilder {
         });
     }
 
+    /// Compare with the pid of the confined process, which is filled in after the fork.
+    pub(super) fn jeq_own_pid(&mut self, jt: JumpTarget, jf: JumpTarget) {
+        self.own_pid_checks.push(self.insns.len());
+        self.jeq(UNKNOWN_PID, jt, jf);
+    }
+
     pub(super) fn jge(&mut self, operand: u32, jt: JumpTarget, jf: JumpTarget) {
         self.insns.push(PendingInsn::JumpCond {
             code: BPF_JMP_JGE_K,
@@ -137,9 +149,9 @@ impl BpfBuilder {
 
     fn label_position(&self, label: Label) -> Result<usize, ConfinementError> {
         self.labels
-            .get(Self::label_idx(label))
-            .copied()
-            .flatten()
+            .iter()
+            .find(|(bound, _)| *bound == label)
+            .map(|(_, position)| *position)
             .ok_or_else(|| ConfinementError::SeccompProgramError {
                 reason: format!("unbound BPF label {label:?}"),
             })
@@ -165,7 +177,7 @@ impl BpfBuilder {
         }
     }
 
-    pub(super) fn finish(self) -> Result<Vec<SockFilter>, ConfinementError> {
+    pub(super) fn finish(self) -> Result<BpfProgram, ConfinementError> {
         if self.insns.len() > BPF_MAXINSNS {
             return Err(ConfinementError::SeccompProgramError {
                 reason: format!(
@@ -214,6 +226,9 @@ impl BpfBuilder {
                 }
             }
         }
-        Ok(out)
+        Ok(BpfProgram {
+            insns: out,
+            own_pid_checks: self.own_pid_checks,
+        })
     }
 }

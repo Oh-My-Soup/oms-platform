@@ -99,9 +99,47 @@ const FS_READ_WRITE_DIR: u64 = LANDLOCK_ACCESS_FS_READ_FILE
 const FS_READ_WRITE_FILE: u64 =
     LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
 
+/// Rights for the devices in [`STANDARD_DEVICES`]. Programs use an `ioctl` to ask if they are a
+/// terminal.
+const FS_STANDARD_DEVICE: u64 = FS_READ_WRITE_FILE | LANDLOCK_ACCESS_FS_IOCTL_DEV;
+
+const STANDARD_DEVICES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+];
+
 const SYSTEM_LIB_DIRS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64"];
 const SYSTEM_LD_CONFIG_PATHS: &[&str] =
     &["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"];
+
+/// Rights that one grant gives, by the type of the path. A type without rights is refused.
+#[derive(Debug, Clone, Copy)]
+struct PathAccess {
+    directory: u64,
+    file: u64,
+    character_device: u64,
+}
+
+impl PathAccess {
+    const fn new(directory: u64, file: u64) -> Self {
+        Self {
+            directory,
+            file,
+            character_device: 0,
+        }
+    }
+}
+
+const READ_ONLY: PathAccess = PathAccess::new(FS_READ_ONLY_DIR, FS_READ_ONLY_FILE);
+const EXECUTABLE: PathAccess = PathAccess::new(FS_EXEC_DIR, FS_EXEC_FILE);
+const DEVICE: PathAccess = PathAccess {
+    directory: 0,
+    file: 0,
+    character_device: FS_STANDARD_DEVICE,
+};
 
 #[repr(C)]
 struct LandlockRulesetAttr {
@@ -203,9 +241,11 @@ pub(crate) struct PreparedLandlock {
 }
 
 impl PreparedLandlock {
-    pub(crate) fn prepare(policy: &ConfinementPolicy) -> Result<Self, ConfinementError> {
-        let abi_version = probe_abi_version()?;
-
+    /// Build the ruleset with the rights of `abi_version`, which the kernel must support.
+    pub(crate) fn prepare(
+        policy: &ConfinementPolicy,
+        abi_version: u32,
+    ) -> Result<Self, ConfinementError> {
         let canonical_exec_path = std::fs::canonicalize(&policy.exec_path).map_err(|error| {
             ConfinementError::InvalidExecPath {
                 path: policy.exec_path.clone(),
@@ -283,8 +323,7 @@ impl PreparedLandlock {
         add_path_rule(
             ruleset_fd.as_raw_fd(),
             &canonical_exec_path,
-            FS_EXEC_FILE & handled_fs,
-            FS_EXEC_FILE & handled_fs,
+            EXECUTABLE,
             handled_fs,
             false,
             &mut seen,
@@ -296,8 +335,7 @@ impl PreparedLandlock {
                 add_path_rule(
                     ruleset_fd.as_raw_fd(),
                     Path::new(dir),
-                    FS_EXEC_DIR & handled_fs,
-                    FS_EXEC_FILE & handled_fs,
+                    EXECUTABLE,
                     handled_fs,
                     true,
                     &mut seen,
@@ -307,8 +345,7 @@ impl PreparedLandlock {
                 add_path_rule(
                     ruleset_fd.as_raw_fd(),
                     Path::new(cfg_path),
-                    FS_READ_ONLY_DIR & handled_fs,
-                    FS_READ_ONLY_FILE & handled_fs,
+                    READ_ONLY,
                     handled_fs,
                     true,
                     &mut seen,
@@ -321,25 +358,56 @@ impl PreparedLandlock {
             add_path_rule(
                 ruleset_fd.as_raw_fd(),
                 ro_path,
-                FS_READ_ONLY_DIR & handled_fs,
-                FS_READ_ONLY_FILE & handled_fs,
+                READ_ONLY,
                 handled_fs,
                 false,
                 &mut seen,
             )?;
         }
 
-        // 4. Explicitly authorized read-write paths (fail closed if missing).
-        for rw_path in &policy.read_write_paths {
+        // 4. Explicitly authorized executable paths (fail closed if missing).
+        for executable_path in &policy.executable_paths {
             add_path_rule(
                 ruleset_fd.as_raw_fd(),
-                rw_path,
-                FS_READ_WRITE_DIR & handled_fs,
-                FS_READ_WRITE_FILE & handled_fs,
+                executable_path,
+                EXECUTABLE,
                 handled_fs,
                 false,
                 &mut seen,
             )?;
+        }
+
+        // 5. Explicitly authorized read-write paths (fail closed if missing). Named pipes connect
+        //    processes, so only a process that may start others can create them.
+        let named_pipes = if policy.allow_subprocess {
+            LANDLOCK_ACCESS_FS_MAKE_FIFO
+        } else {
+            0
+        };
+        let read_write = PathAccess::new(FS_READ_WRITE_DIR | named_pipes, FS_READ_WRITE_FILE);
+        for rw_path in &policy.read_write_paths {
+            add_path_rule(
+                ruleset_fd.as_raw_fd(),
+                rw_path,
+                read_write,
+                handled_fs,
+                false,
+                &mut seen,
+            )?;
+        }
+
+        // 6. Standard devices (if enabled).
+        if policy.allow_standard_devices {
+            for device in STANDARD_DEVICES {
+                add_path_rule(
+                    ruleset_fd.as_raw_fd(),
+                    Path::new(device),
+                    DEVICE,
+                    handled_fs,
+                    true,
+                    &mut seen,
+                )?;
+            }
         }
 
         Ok(Self {
@@ -370,8 +438,7 @@ impl PreparedLandlock {
 fn add_path_rule(
     ruleset_fd: RawFd,
     path: &Path,
-    dir_access: u64,
-    file_access: u64,
+    access: PathAccess,
     handled_fs: u64,
     ignore_missing: bool,
     seen: &mut HashSet<(u64, u64, u64)>,
@@ -412,9 +479,11 @@ fn add_path_rule(
 
     let file_type = st.st_mode & libc::S_IFMT;
     let allowed_access = if file_type == libc::S_IFDIR {
-        dir_access & handled_fs
+        access.directory & handled_fs
     } else if file_type == libc::S_IFREG {
-        file_access & FS_FILE_ALLOWED_MASK & handled_fs
+        access.file & FS_FILE_ALLOWED_MASK & handled_fs
+    } else if file_type == libc::S_IFCHR && access.character_device != 0 {
+        access.character_device & FS_FILE_ALLOWED_MASK & handled_fs
     } else {
         return Err(ConfinementError::InvalidPolicy {
             reason: format!(

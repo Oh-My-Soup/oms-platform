@@ -11,9 +11,9 @@ use std::{
 };
 
 use oms_confinement::{
-    CaptureEnd, ChildSlot, ConfinedChild, ConfinementPolicy, ProcessGroupChild, RevocableChildren,
-    Revoked, StdioConfig, capture_output, kill_process_group, spawn_clean_env, spawn_confined,
-    spawn_confined_with_stdio,
+    CaptureEnd, ChildSlot, ConfinedChild, ConfinementPolicy, GroupSlot, ProcessGroupChild,
+    RevocableChildren, Revoked, StdioConfig, capture_output, kill_process_group, spawn_clean_env,
+    spawn_confined, spawn_confined_with_stdio,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -126,6 +126,38 @@ async fn dropping_a_reaped_confined_child_kills_its_orphans() {
 
     drop(child);
     assert!(stops(orphan).await, "orphan survived the drop");
+}
+
+/// The process group in `/proc/<pid>/stat` of a program whose name has no space.
+fn process_group_of(pid: u32) -> u32 {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .expect("read stat")
+        .split_ascii_whitespace()
+        .nth(4)
+        .and_then(|group| group.parse().ok())
+        .expect("numeric process group")
+}
+
+#[tokio::test]
+async fn process_groups_of_a_confined_child_are_killed_with_it() {
+    let policy = ConfinementPolicy::new("/bin/sh", "domain-groups")
+        .with_executable_paths(["/usr", "/bin", "/lib"].map(PathBuf::from))
+        .with_allow_subprocess(true)
+        .with_allow_process_groups(true)
+        .with_allow_standard_devices(true)
+        .with_env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    // `timeout` moves itself and its command to a new group before it starts the command.
+    let script = "timeout 300 sh -c 'echo $$; exec sleep 300' & read -r line; exit 0";
+    let mut child = spawn_confined(&policy, ["-c", script]).expect("spawn confined shell");
+    let leader = child.id().expect("leader pid");
+    let grouped = read_pid(child.take_stdout()).await;
+    assert_ne!(process_group_of(grouped), leader);
+
+    drop(child.take_stdin());
+    assert!(child.wait().await.expect("wait for shell").success());
+    assert!(is_running(grouped), "the test needs a process to kill");
+    child.kill_tree().await.expect("kill the session");
+    assert!(stops(grouped).await, "the other process group survived");
 }
 
 #[tokio::test]
@@ -280,5 +312,30 @@ async fn revocation_kills_attached_children_and_later_ones() {
     let (late, late_pid) = confined_sleeper();
     assert_eq!(children.attach(Arc::clone(&late)).await, Err(Revoked));
     assert!(late.lock().await.is_none());
+    assert!(stops(late_pid).await, "late child survived");
+}
+
+#[tokio::test]
+async fn revocation_kills_children_without_a_sandbox() {
+    let children = RevocableChildren::new();
+    let mut child = spawn_shell("sleep 300 >/dev/null 2>&1 & echo $!; wait");
+    let background = read_pid(child.take_stdout()).await;
+    let slot: GroupSlot = Arc::new(Mutex::new(Some(child)));
+    children
+        .attach_group(Arc::clone(&slot))
+        .await
+        .expect("attach before the revocation");
+    let (confined, confined_pid) = confined_sleeper();
+    children.attach(confined).await.expect("attach confined");
+
+    assert_eq!(children.revoke().await.expect("revoke").len(), 2);
+    assert!(slot.lock().await.is_none());
+    assert!(stops(background).await, "descendant survived");
+    assert!(stops(confined_pid).await, "confined child survived");
+
+    let late = spawn_shell("sleep 300");
+    let late_pid = late.id().expect("child pid");
+    let late: GroupSlot = Arc::new(Mutex::new(Some(late)));
+    assert_eq!(children.attach_group(late).await, Err(Revoked));
     assert!(stops(late_pid).await, "late child survived");
 }

@@ -1,5 +1,7 @@
 //! Children that lead their own process group, and the kill of that whole group.
 
+#[cfg(target_os = "linux")]
+mod session;
 mod unix;
 
 use std::{ffi::OsStr, io, path::Path, process::ExitStatus};
@@ -60,6 +62,9 @@ pub struct ProcessGroupChild {
     leader: Child,
     leader_pid: u32,
     group_killed: bool,
+    /// Whether the leader also leads a session whose other groups are killed with it.
+    #[cfg(target_os = "linux")]
+    leads_session: bool,
 }
 
 impl ProcessGroupChild {
@@ -69,7 +74,15 @@ impl ProcessGroupChild {
             leader,
             leader_pid,
             group_killed: false,
+            #[cfg(target_os = "linux")]
+            leads_session: false,
         }
+    }
+
+    /// Record that the leader also leads a session, so that a kill covers all groups in it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mark_session_leader(&mut self) {
+        self.leads_session = true;
     }
 
     /// OS process ID of the leader (`None` after it was reaped).
@@ -128,6 +141,10 @@ impl ProcessGroupChild {
     pub(crate) fn start_kill_group_even_if_reaped(&mut self) -> io::Result<()> {
         if !self.group_killed {
             kill_process_group(self.leader_pid)?;
+            #[cfg(target_os = "linux")]
+            if self.leads_session {
+                session::kill_session(self.leader_pid, self.leader.id().is_none())?;
+            }
             self.group_killed = true;
         }
         if self.leader.id().is_none() {

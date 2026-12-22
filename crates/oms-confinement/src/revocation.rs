@@ -14,13 +14,16 @@ use std::{
 
 use tokio::sync::Mutex;
 
-use crate::child::ConfinedChild;
+use crate::{child::ConfinedChild, process_group::ProcessGroupChild};
 
 /// A confined child shared between its client and [`RevocableChildren`]. Whoever kills the child
 /// first takes it out and leaves `None`.
 pub type ChildSlot = Arc<Mutex<Option<ConfinedChild>>>;
 
-/// The authority was already revoked, so [`RevocableChildren::attach`] killed the child.
+/// Like [`ChildSlot`], for a child without a sandbox that leads its own process group.
+pub type GroupSlot = Arc<Mutex<Option<ProcessGroupChild>>>;
+
+/// The authority was already revoked, so the child that should be attached was killed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Revoked;
 
@@ -32,11 +35,12 @@ impl fmt::Display for Revoked {
 
 impl Error for Revoked {}
 
-/// The revoked flag of one authority and the confined children that run under it.
+/// The revoked flag of one authority and the children that run under it.
 #[derive(Debug, Default)]
 pub struct RevocableChildren {
     revoked: AtomicBool,
     attached: Mutex<Vec<ChildSlot>>,
+    attached_groups: Mutex<Vec<GroupSlot>>,
 }
 
 impl RevocableChildren {
@@ -57,15 +61,32 @@ impl RevocableChildren {
     /// If the authority was already revoked, also concurrently, the child is killed immediately and
     /// [`Revoked`] is returned.
     pub async fn attach(&self, slot: ChildSlot) -> Result<(), Revoked> {
-        let mut attached = self.attached.lock().await;
+        self.attach_to(&self.attached, slot).await
+    }
+
+    /// Attach a child without a sandbox so that [`Self::revoke`] kills its process group.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::attach`].
+    pub async fn attach_group(&self, slot: GroupSlot) -> Result<(), Revoked> {
+        self.attach_to(&self.attached_groups, slot).await
+    }
+
+    async fn attach_to<Child: KillChild>(
+        &self,
+        attached: &Mutex<Vec<Arc<Mutex<Option<Child>>>>>,
+        slot: Arc<Mutex<Option<Child>>>,
+    ) -> Result<(), Revoked> {
+        let mut attached = attached.lock().await;
         if self.is_revoked() {
             drop(attached);
             if let Some(mut child) = slot.lock().await.take() {
                 #[expect(
                     clippy::let_underscore_must_use,
-                    reason = "best-effort kill: the caller gets Revoked either way and ConfinedChild::drop retries the kill"
+                    reason = "best-effort kill: the caller gets Revoked either way and dropping the child retries the kill"
                 )]
-                let _ = child.kill_tree().await;
+                let _ = child.kill().await;
             }
             return Err(Revoked);
         }
@@ -73,7 +94,7 @@ impl RevocableChildren {
         Ok(())
     }
 
-    /// Set the revoked flag, then kill the process tree of every attached child.
+    /// Set the revoked flag, then kill every attached child with its process tree or group.
     ///
     /// Returns the exit status of each child killed by this call.
     ///
@@ -84,7 +105,15 @@ impl RevocableChildren {
     pub async fn revoke(&self) -> io::Result<Vec<ExitStatus>> {
         self.revoked.store(true, Ordering::SeqCst);
         let mut attached = self.attached.lock().await;
-        kill_children(&mut attached).await
+        let killed = kill_children(&mut attached).await;
+        drop(attached);
+        let mut attached_groups = self.attached_groups.lock().await;
+        let killed_groups = kill_children(&mut attached_groups).await;
+        drop(attached_groups);
+
+        let mut statuses = killed?;
+        statuses.extend(killed_groups?);
+        Ok(statuses)
     }
 }
 
@@ -96,6 +125,12 @@ trait KillChild {
 impl KillChild for ConfinedChild {
     fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
         self.kill_tree()
+    }
+}
+
+impl KillChild for ProcessGroupChild {
+    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+        self.kill_group()
     }
 }
 

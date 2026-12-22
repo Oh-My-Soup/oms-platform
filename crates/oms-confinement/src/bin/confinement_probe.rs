@@ -19,6 +19,7 @@ use std::{
     net::{TcpStream, UdpSocket},
     os::unix::net::{UnixListener, UnixStream},
     process::Command,
+    time::SystemTime,
 };
 
 fn format_io_err(error: &io::Error) -> String {
@@ -27,6 +28,10 @@ fn format_io_err(error: &io::Error) -> String {
         error.kind(),
         error.raw_os_error().unwrap_or(-1)
     )
+}
+
+fn errno<T>(result: io::Result<T>) -> i32 {
+    result.map_or_else(|error| error.raw_os_error().unwrap_or(-1), |_| 0)
 }
 
 fn main() {
@@ -56,6 +61,50 @@ fn main() {
             match res {
                 Ok(()) => println!("OK"),
                 Err(error) => println!("{}", format_io_err(&error)),
+            }
+        }
+        "change-metadata" => {
+            let path = args.get(2).expect("missing path");
+            let permissions = fs::metadata(path).expect("stat").permissions();
+            println!(
+                "CHMOD={}",
+                errno(fs::set_permissions(path, permissions.clone()))
+            );
+            println!(
+                "CHOWN={}",
+                errno(std::os::unix::fs::chown(path, None, None))
+            );
+            let file = fs::File::open(path).expect("open for reading");
+            println!("FCHMOD={}", errno(file.set_permissions(permissions)));
+            println!("UTIME={}", errno(file.set_modified(SystemTime::now())));
+            #[cfg(target_os = "linux")]
+            {
+                let c_path = std::ffi::CString::new(path.as_str()).expect("path without NUL");
+                // SAFETY: the path and the name are NUL-terminated strings, and the value is one
+                // readable byte. All of them outlive the call.
+                let xattr_ret = unsafe {
+                    libc::setxattr(
+                        c_path.as_ptr(),
+                        c"user.oms-probe".as_ptr(),
+                        c"1".as_ptr().cast(),
+                        1,
+                        0,
+                    )
+                };
+                let xattr = if xattr_ret < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                };
+                println!("SETXATTR={}", errno(xattr));
+                // SAFETY: `c_path` is a NUL-terminated string that outlives the call.
+                let truncate_ret = unsafe { libc::truncate(c_path.as_ptr(), 0) };
+                let truncate = if truncate_ret < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                };
+                println!("TRUNCATE={}", errno(truncate));
             }
         }
         "tcp-connect" => {

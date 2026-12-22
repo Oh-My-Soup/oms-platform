@@ -12,7 +12,10 @@
 use std::{
     collections::HashMap,
     fs,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::PermissionsExt,
+    },
     path::{Path, PathBuf},
     sync::{
         Once,
@@ -425,6 +428,72 @@ async fn authorized_read_write_path_allows_scoped_writes_only() {
         format!("ERR:PermissionDenied:{}", libc::EACCES)
     );
     assert!(!denied_file.exists());
+}
+
+#[tokio::test]
+async fn metadata_changes_need_a_write_path() {
+    let dir = TempDir::new("metadata");
+    let file = dir.path().join("file.txt");
+    fs::write(&file, "content").unwrap();
+    let args = ["change-metadata", file.to_str().unwrap()];
+
+    let read_only =
+        ConfinementPolicy::new(probe_bin(), "domain-metadata").with_read_only_path(dir.path());
+    let (stdout, _) = run_probe_output(&read_only, &args).await;
+    assert_eq!(
+        stdout,
+        ["CHMOD", "CHOWN", "FCHMOD", "UTIME", "SETXATTR", "TRUNCATE"]
+            .map(|name| format!("{name}={}", libc::EPERM))
+            .join("\n")
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "content");
+
+    // The file system may not support extended attributes, so their result is not checked.
+    let writing =
+        ConfinementPolicy::new(probe_bin(), "domain-metadata").with_read_write_path(dir.path());
+    let (stdout, _) = run_probe_output(&writing, &args).await;
+    assert!(
+        stdout.starts_with("CHMOD=0\nCHOWN=0\nFCHMOD=0\nUTIME=0\n"),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn executable_paths_can_be_run_but_not_written() {
+    let dir = TempDir::new("executable");
+    let tool = dir.path().join("tool");
+    fs::write(&tool, "#!/bin/sh\necho ran\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        "{}; echo changed 2>/dev/null >{} || echo refused",
+        tool.display(),
+        dir.path().join("new").display()
+    );
+    let args = ["-c", script.as_str()];
+
+    let policy = ConfinementPolicy::new("/bin/sh", "domain-executable")
+        .with_allow_subprocess(true)
+        .with_allow_standard_devices(true);
+    let executable = policy
+        .clone()
+        .with_executable_paths([dir.path().to_path_buf()]);
+    let (stdout, _) = run_probe_output(&executable, &args).await;
+    assert_eq!(stdout, "ran\nrefused");
+
+    let readable = policy.with_read_only_path(dir.path());
+    let (stdout, _) = run_probe_output(&readable, &args).await;
+    assert_eq!(stdout, "refused");
+}
+
+#[tokio::test]
+async fn standard_devices_need_the_policy_switch() {
+    let args = ["-c", "echo x >/dev/null && echo written"];
+    let policy = ConfinementPolicy::new("/bin/sh", "domain-devices");
+    let allowed = policy.clone().with_allow_standard_devices(true);
+    assert_eq!(run_probe_output(&allowed, &args).await.0, "written");
+
+    let mut denied = spawn_confined(&policy, args).expect("spawn confined shell");
+    assert!(!denied.wait().await.expect("wait for shell").success());
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Denied syscall numbers per CPU architecture.
+//! Syscall numbers that the filter checks, per CPU architecture.
 
 // Syscall numbers not always present in older libc bindings:
 #[cfg(target_arch = "x86_64")]
@@ -11,11 +11,19 @@ pub(super) mod arch {
     pub(in crate::seccomp) const SYS_SOCKETPAIR: u32 = 53;
     pub(in crate::seccomp) const SYS_PRCTL: u32 = 157;
     pub(in crate::seccomp) const SYS_PRLIMIT64: u32 = 302;
+    pub(in crate::seccomp) const SYS_SETPGID: u32 = 109;
+    pub(in crate::seccomp) const SYS_SOCKET: u32 = 41;
+    pub(in crate::seccomp) const SYS_IOCTL: u32 = 16;
+    pub(in crate::seccomp) const SYS_FCNTL: u32 = 72;
+    pub(in crate::seccomp) const SYS_OPEN: Option<u32> = Some(2);
+    pub(in crate::seccomp) const SYS_OPENAT: u32 = 257;
+    pub(in crate::seccomp) const SYS_OPENAT2: u32 = 437;
+    pub(in crate::seccomp) const SYS_TRUNCATE: u32 = 76;
+    pub(in crate::seccomp) const SYS_KILL: u32 = 62;
 
     pub(in crate::seccomp) const ALWAYS_DENIED: &[u32] = &[
         101, // ptrace
         103, // syslog
-        109, // setpgid
         112, // setsid
         134, // uselib
         135, // personality
@@ -78,15 +86,52 @@ pub(super) mod arch {
         41,  // socket
         42,  // connect
         43,  // accept
-        44,  // sendto
-        45,  // recvfrom
-        46,  // sendmsg
-        47,  // recvmsg
         49,  // bind
         50,  // listen
         288, // accept4
         299, // recvmmsg
         307, // sendmmsg
+    ];
+
+    /// Reading and writing a socket that is already open.
+    pub(in crate::seccomp) const SOCKET_IO: &[u32] = &[
+        44, // sendto
+        45, // recvfrom
+        46, // sendmsg
+        47, // recvmsg
+    ];
+
+    /// Changes of mode, owner, timestamps, extended attributes and inode flags.
+    pub(in crate::seccomp) const METADATA_DENIED: &[u32] = &[
+        90,  // chmod
+        91,  // fchmod
+        92,  // chown
+        93,  // fchown
+        94,  // lchown
+        132, // utime
+        188, // setxattr
+        189, // lsetxattr
+        190, // fsetxattr
+        197, // removexattr
+        198, // lremovexattr
+        199, // fremovexattr
+        235, // utimes
+        260, // fchownat
+        261, // futimesat
+        268, // fchmodat
+        280, // utimensat
+        452, // fchmodat2
+        463, // setxattrat
+        466, // removexattrat
+        469, // file_setattr
+    ];
+
+    /// Calls that send a signal to the process or thread in their first argument, except `kill`.
+    pub(in crate::seccomp) const SIGNAL_SENDERS: &[u32] = &[
+        129, // rt_sigqueueinfo
+        200, // tkill
+        234, // tgkill
+        297, // rt_tgsigqueueinfo
     ];
 }
 
@@ -100,11 +145,19 @@ pub(super) mod arch {
     pub(in crate::seccomp) const SYS_SOCKETPAIR: u32 = 199;
     pub(in crate::seccomp) const SYS_PRCTL: u32 = 167;
     pub(in crate::seccomp) const SYS_PRLIMIT64: u32 = 261;
+    pub(in crate::seccomp) const SYS_SETPGID: u32 = 154;
+    pub(in crate::seccomp) const SYS_SOCKET: u32 = 198;
+    pub(in crate::seccomp) const SYS_IOCTL: u32 = 29;
+    pub(in crate::seccomp) const SYS_FCNTL: u32 = 25;
+    pub(in crate::seccomp) const SYS_OPEN: Option<u32> = None;
+    pub(in crate::seccomp) const SYS_OPENAT: u32 = 56;
+    pub(in crate::seccomp) const SYS_OPENAT2: u32 = 437;
+    pub(in crate::seccomp) const SYS_TRUNCATE: u32 = 45;
+    pub(in crate::seccomp) const SYS_KILL: u32 = 129;
 
     pub(in crate::seccomp) const ALWAYS_DENIED: &[u32] = &[
         117, // ptrace
         116, // syslog
-        154, // setpgid
         157, // setsid
         92,  // personality
         41,  // pivot_root
@@ -162,14 +215,45 @@ pub(super) mod arch {
         198, // socket
         203, // connect
         202, // accept
-        206, // sendto
-        207, // recvfrom
-        211, // sendmsg
-        212, // recvmsg
         200, // bind
         201, // listen
         242, // accept4
         243, // recvmmsg
         269, // sendmmsg
+    ];
+
+    /// Reading and writing a socket that is already open.
+    pub(in crate::seccomp) const SOCKET_IO: &[u32] = &[
+        206, // sendto
+        207, // recvfrom
+        211, // sendmsg
+        212, // recvmsg
+    ];
+
+    /// Changes of mode, owner, timestamps, extended attributes and inode flags.
+    pub(in crate::seccomp) const METADATA_DENIED: &[u32] = &[
+        5,   // setxattr
+        6,   // lsetxattr
+        7,   // fsetxattr
+        14,  // removexattr
+        15,  // lremovexattr
+        16,  // fremovexattr
+        52,  // fchmod
+        53,  // fchmodat
+        54,  // fchownat
+        55,  // fchown
+        88,  // utimensat
+        452, // fchmodat2
+        463, // setxattrat
+        466, // removexattrat
+        469, // file_setattr
+    ];
+
+    /// Calls that send a signal to the process or thread in their first argument, except `kill`.
+    pub(in crate::seccomp) const SIGNAL_SENDERS: &[u32] = &[
+        130, // tkill
+        131, // tgkill
+        138, // rt_sigqueueinfo
+        240, // rt_tgsigqueueinfo
     ];
 }

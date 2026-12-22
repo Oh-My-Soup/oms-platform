@@ -13,9 +13,13 @@ Shared Linux crates for [OMS](https://github.com/Oh-My-Soup/oms-next). One reads
 
 `WorkspaceBoundary` in the same crate only checks a path and does not open it. It allows symlinks whose target is inside the workspace. A symlink that changes after the check is not noticed.
 
-`oms-confinement` does not start a sandboxed program if the kernel lacks Landlock or seccomp. On kernels with a Landlock ABI below 6 (before Linux 6.12), it cannot stop a sandboxed program from sending signals to other processes of the same user.
+`oms-confinement` does not start a sandboxed program if the kernel lacks Landlock or seccomp. What Landlock does not cover is left to the seccomp filter:
 
-A timeout, a cancellation or a revocation kills the whole process group. After a normal exit, dropping a sandboxed child also kills the background processes it left, while those of a program started with `spawn_clean_env` keep running. That function has no sandbox.
+- A program without writable paths cannot change modes, owners, timestamps or extended attributes. With writable paths it can, and not only below these paths: no Linux feature used here limits such changes to a directory.
+- With a Landlock ABI below 3 (before Linux 6.2), the filter denies truncating a file by its path or while opening it for reading.
+- With a Landlock ABI below 6 (before Linux 6.12), a program can only signal itself and its own process group. Processes that it starts can only signal the whole group, so a shell cannot end one background job with `kill`.
+
+A timeout, a cancellation or a revocation kills the whole process group. After a normal exit, dropping a sandboxed child also kills the background processes it left, while those of a program started with `spawn_clean_env` keep running. That function has no sandbox. If a policy sets `allow_process_groups`, the sandboxed program leads a session of its own, and all of its groups are killed.
 
 ## Audit
 

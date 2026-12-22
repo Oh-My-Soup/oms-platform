@@ -7,7 +7,7 @@ use std::io;
 use super::bpf::{BpfBuilder, JumpTarget, Label, SockFilter};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::syscalls::arch;
-use crate::error::ConfinementError;
+use crate::{error::ConfinementError, policy::ConfinementPolicy};
 
 // seccomp(2) operations
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
@@ -26,6 +26,8 @@ const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
 const OFFSET_ARG0_LO: u32 = 16;
 const OFFSET_ARG0_HI: u32 = 20;
+const OFFSET_ARG1_LO: u32 = 24;
+const OFFSET_ARG2_LO: u32 = 32;
 
 // clone(2) flags (<linux/sched.h>)
 const CLONE_NEWTIME: u32 = 0x0000_0080;
@@ -53,6 +55,29 @@ const PR_SET_DUMPABLE: u32 = 4;
 const PR_SET_PTRACER: u32 = 0x5961_6d61;
 
 const AF_UNIX_U32: u32 = libc::AF_UNIX as u32;
+
+/// Set in `SOCK_DGRAM` and `SOCK_RAW`, but not in `SOCK_STREAM` and `SOCK_SEQPACKET`.
+const SOCK_DGRAM_BIT: u32 = 2;
+
+// open(2) flags
+const O_WRONLY: u32 = libc::O_WRONLY as u32;
+const O_RDWR: u32 = libc::O_RDWR as u32;
+const O_TRUNC: u32 = libc::O_TRUNC as u32;
+
+// fcntl(2) commands and ioctl(2) requests that choose which process gets the signals of a file
+const F_SETOWN: u32 = 8;
+const F_SETOWN_EX: u32 = 15;
+const FIOSETOWN: u32 = 0x8901;
+const SIOCSPGRP: u32 = 0x8902;
+
+// ioctl(2) requests that change inode flags through a descriptor opened for reading
+const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
+const FS_IOC_FSSETXATTR: u32 = 0x401c_5820;
+
+/// First Landlock ABI that controls truncation.
+const LANDLOCK_ABI_TRUNCATE: u32 = 3;
+/// First Landlock ABI that keeps signals inside the sandbox.
+const LANDLOCK_ABI_SIGNAL_SCOPE: u32 = 6;
 
 /// Binary representation of Linux `struct sock_fprog`.
 #[repr(C)]
@@ -97,16 +122,18 @@ pub(crate) fn probe_seccomp_support() -> Result<(), ConfinementError> {
 /// Pre-assembled seccomp-BPF filter program ready for zero-allocation installation in `pre_exec`.
 pub(crate) struct PreparedSeccomp {
     insns: Vec<SockFilter>,
+    own_pid_checks: Vec<usize>,
 }
 
 impl PreparedSeccomp {
+    /// Build the filter for `policy`. It covers what Landlock with `landlock_abi` does not.
     pub(crate) fn build(
-        allow_network: bool,
-        allow_subprocess: bool,
+        policy: &ConfinementPolicy,
+        landlock_abi: u32,
     ) -> Result<Self, ConfinementError> {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
-            let _ = (allow_network, allow_subprocess);
+            let _ = (policy, landlock_abi);
             return Err(ConfinementError::UnsupportedArchitecture {
                 arch: std::env::consts::ARCH,
             });
@@ -114,6 +141,10 @@ impl PreparedSeccomp {
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
+            let allow_network = policy.allow_network;
+            let allow_subprocess = policy.allow_subprocess;
+            let restrict_unix_sockets = !allow_network || !policy.allow_unix_sockets;
+            let read_only = policy.read_write_paths.is_empty();
             let mut builder = BpfBuilder::new();
 
             // 1. Validate syscall architecture (prevent 32-bit/compat syscall number bypasses).
@@ -131,23 +162,45 @@ impl PreparedSeccomp {
             }
 
             // 3. Unconditionally blocked dangerous kernel/escape syscalls -> EPERM.
-            for &nr in arch::ALWAYS_DENIED {
-                builder.jeq(nr, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
+            deny_all(&mut builder, arch::ALWAYS_DENIED);
+            if !policy.allow_process_groups {
+                deny_all(&mut builder, &[arch::SYS_SETPGID]);
             }
 
             // 4. Subprocess spawning syscalls when `!allow_subprocess` -> EPERM.
             if !allow_subprocess {
-                for &nr in arch::SUBPROCESS_DENIED {
-                    builder.jeq(nr, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
+                deny_all(&mut builder, arch::SUBPROCESS_DENIED);
+            }
+
+            // 5. Network syscalls when `!allow_network` -> EPERM. A program that starts others may
+            //    talk to them over a socketpair. No other socket can exist then, because `socket`
+            //    is denied and no descriptor above stderr is inherited.
+            if !allow_network {
+                deny_all(&mut builder, arch::NETWORK_DENIED);
+                if !allow_subprocess {
+                    deny_all(&mut builder, arch::SOCKET_IO);
                 }
             }
 
-            // 5. Network syscalls when `!allow_network` -> EPERM.
-            if !allow_network {
-                for &nr in arch::NETWORK_DENIED {
-                    builder.jeq(nr, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
-                }
+            // Landlock has no right for metadata, so a process that may not write any file may not
+            // change metadata either. The descriptor based calls work on files opened for reading.
+            if read_only {
+                deny_all(&mut builder, arch::METADATA_DENIED);
             }
+
+            // truncate(2) works on a path. Landlock checks it only since ABI 3.
+            if read_only || landlock_abi < LANDLOCK_ABI_TRUNCATE {
+                deny_all(&mut builder, &[arch::SYS_TRUNCATE]);
+            }
+            if landlock_abi < LANDLOCK_ABI_TRUNCATE {
+                deny_truncating_open_for_reading(&mut builder);
+            }
+
+            let unscoped_signals = landlock_abi < LANDLOCK_ABI_SIGNAL_SCOPE;
+            if unscoped_signals {
+                restrict_signals_to_own_process(&mut builder);
+            }
+            deny_ioctl_requests(&mut builder, read_only, unscoped_signals);
 
             // 6. Always return ENOSYS for clone3 so glibc pthread_create falls back to clone(2),
             //    allowing BPF inspection of clone flags (namespace flags + CLONE_THREAD).
@@ -184,9 +237,10 @@ impl PreparedSeccomp {
             }
             builder.bind(Label::SkipClone);
 
-            // 8. When `!allow_network`, restrict socketpair(domain, ...) to anonymous AF_UNIX only
-            //    (cannot bind/connect/sendmsg, purely equivalent to pipe2 for internal runtime signaling).
-            if !allow_network {
+            // 8. When local sockets are off limits, restrict socketpair(domain, type, ...) to
+            //    AF_UNIX pairs that stay connected to each other. A datagram socket could still
+            //    send to the path of any socket.
+            if restrict_unix_sockets {
                 builder.jeq(
                     arch::SYS_SOCKETPAIR,
                     JumpTarget::Next,
@@ -197,10 +251,33 @@ impl PreparedSeccomp {
                 builder.ld_abs(OFFSET_ARG0_LO);
                 builder.jeq(
                     AF_UNIX_U32,
-                    JumpTarget::Label(Label::Allow),
+                    JumpTarget::Next,
                     JumpTarget::Label(Label::Eperm),
                 );
+                builder.ld_abs(OFFSET_ARG1_LO);
+                builder.jset(
+                    SOCK_DGRAM_BIT,
+                    JumpTarget::Label(Label::Eperm),
+                    JumpTarget::Label(Label::Allow),
+                );
                 builder.bind(Label::SkipSocketpair);
+            }
+
+            // With network access, socket(domain, ...) must not reach local services such as D-Bus,
+            // which can start programs outside the sandbox.
+            if allow_network && restrict_unix_sockets {
+                builder.jeq(
+                    arch::SYS_SOCKET,
+                    JumpTarget::Next,
+                    JumpTarget::Label(Label::SkipSocket),
+                );
+                builder.ld_abs(OFFSET_ARG0_LO);
+                builder.jeq(
+                    AF_UNIX_U32,
+                    JumpTarget::Label(Label::Eperm),
+                    JumpTarget::Label(Label::Allow),
+                );
+                builder.bind(Label::SkipSocket);
             }
 
             // 9. Inspect prctl(option, ...): block PR_SET_PDEATHSIG (1), PR_SET_DUMPABLE (4),
@@ -261,14 +338,149 @@ impl PreparedSeccomp {
             builder.bind(Label::Kill);
             builder.ret(SECCOMP_RET_KILL_PROCESS);
 
-            let insns = builder.finish()?;
-            Ok(Self { insns })
+            let program = builder.finish()?;
+            Ok(Self {
+                insns: program.insns,
+                own_pid_checks: program.own_pid_checks,
+            })
+        }
+    }
+
+    /// Fill in the pid of the confined process. Async-signal-safe, so that the child can call it
+    /// between fork and exec.
+    pub(crate) fn set_own_pid(&mut self, pid: u32) {
+        for position in &self.own_pid_checks {
+            if let Some(insn) = self.insns.get_mut(*position) {
+                insn.operand = pid;
+            }
         }
     }
 
     pub(crate) fn as_slice(&self) -> &[SockFilter] {
         &self.insns
     }
+}
+
+/// Return `EPERM` if the loaded value, a syscall number or an ioctl request, is in `denied`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn deny_all(builder: &mut BpfBuilder, denied: &[u32]) {
+    for &value in denied {
+        builder.jeq(value, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
+    }
+}
+
+/// Deny `O_TRUNC` in an open that is not for writing. Before ABI 3, Landlock only checks the right
+/// to read for it, although the file is emptied.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn deny_truncating_open_for_reading(builder: &mut BpfBuilder) {
+    // The flags of openat2 are in a struct that the filter cannot read. Callers fall back to openat.
+    builder.jeq(
+        arch::SYS_OPENAT2,
+        JumpTarget::Label(Label::Enosys),
+        JumpTarget::Next,
+    );
+    if let Some(open) = arch::SYS_OPEN {
+        builder.jeq(open, JumpTarget::Next, JumpTarget::Label(Label::SkipOpen));
+        builder.ld_abs(OFFSET_ARG1_LO);
+        builder.ja(Label::OpenFlags);
+        builder.bind(Label::SkipOpen);
+    }
+    builder.jeq(
+        arch::SYS_OPENAT,
+        JumpTarget::Next,
+        JumpTarget::Label(Label::SkipOpenat),
+    );
+    builder.ld_abs(OFFSET_ARG2_LO);
+    builder.bind(Label::OpenFlags);
+    builder.jset(O_TRUNC, JumpTarget::Next, JumpTarget::Label(Label::Allow));
+    // Only O_WRONLY and O_RDWR alone need the right to write. Both together open a file without
+    // any right, but still truncate it.
+    builder.jset(
+        O_WRONLY,
+        JumpTarget::Label(Label::OpenForWriting),
+        JumpTarget::Next,
+    );
+    builder.jset(
+        O_RDWR,
+        JumpTarget::Label(Label::Allow),
+        JumpTarget::Label(Label::Eperm),
+    );
+    builder.bind(Label::OpenForWriting);
+    builder.jset(
+        O_RDWR,
+        JumpTarget::Label(Label::Eperm),
+        JumpTarget::Label(Label::Allow),
+    );
+    builder.bind(Label::SkipOpenat);
+}
+
+/// Let the confined process send signals only to itself and to its process group. Every process of
+/// that group is confined. The pid stays reserved as long as the group exists.
+///
+/// Processes that it starts have another pid, so they can only signal the whole group.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn restrict_signals_to_own_process(builder: &mut BpfBuilder) {
+    builder.jeq(
+        arch::SYS_KILL,
+        JumpTarget::Next,
+        JumpTarget::Label(Label::SkipKill),
+    );
+    builder.ld_abs(OFFSET_ARG0_LO);
+    builder.jeq(0, JumpTarget::Label(Label::Allow), JumpTarget::Next);
+    builder.jeq_own_pid(
+        JumpTarget::Label(Label::Allow),
+        JumpTarget::Label(Label::Eperm),
+    );
+    builder.bind(Label::SkipKill);
+
+    for &nr in arch::SIGNAL_SENDERS {
+        builder.jeq(nr, JumpTarget::Label(Label::OwnPid), JumpTarget::Next);
+    }
+    builder.ja(Label::SkipOwnPid);
+    builder.bind(Label::OwnPid);
+    builder.ld_abs(OFFSET_ARG0_LO);
+    builder.jeq_own_pid(
+        JumpTarget::Label(Label::Allow),
+        JumpTarget::Label(Label::Eperm),
+    );
+    builder.bind(Label::SkipOwnPid);
+
+    // The owner of a file gets a signal of the caller's choice when the file is ready.
+    builder.jeq(
+        arch::SYS_FCNTL,
+        JumpTarget::Next,
+        JumpTarget::Label(Label::SkipFcntl),
+    );
+    builder.ld_abs(OFFSET_ARG1_LO);
+    builder.jeq(F_SETOWN, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
+    builder.jeq(
+        F_SETOWN_EX,
+        JumpTarget::Label(Label::Eperm),
+        JumpTarget::Label(Label::Allow),
+    );
+    builder.bind(Label::SkipFcntl);
+}
+
+/// Deny the ioctl requests that do the same as calls which are denied elsewhere.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn deny_ioctl_requests(builder: &mut BpfBuilder, inode_flags: bool, signal_owner: bool) {
+    if !inode_flags && !signal_owner {
+        return;
+    }
+    builder.jeq(
+        arch::SYS_IOCTL,
+        JumpTarget::Next,
+        JumpTarget::Label(Label::SkipIoctl),
+    );
+    builder.ld_abs(OFFSET_ARG1_LO);
+    if inode_flags {
+        deny_all(builder, &[FS_IOC_SETFLAGS, FS_IOC_FSSETXATTR]);
+    }
+    if signal_owner {
+        deny_all(builder, &[FIOSETOWN, SIOCSPGRP]);
+    }
+    builder.ja(Label::Allow);
+    builder.bind(Label::SkipIoctl);
 }
 
 /// Install a pre-assembled seccomp-BPF filter inside `pre_exec`.
@@ -300,323 +512,4 @@ pub(crate) unsafe fn install_in_pre_exec(insns: &[SockFilter]) -> Result<(), io:
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::seccomp::bpf::{
-        BPF_JMP_JA, BPF_JMP_JEQ_K, BPF_JMP_JGE_K, BPF_JMP_JSET_K, BPF_LD_W_ABS, BPF_RET_K,
-    };
-
-    /// Minimal classic-BPF VM over `struct seccomp_data` to verify every filter branch.
-    fn eval_bpf(prog: &[SockFilter], arch: u32, nr: u32, args: [u64; 6]) -> u32 {
-        let mut data = [0u8; 64];
-        data[0..4].copy_from_slice(&nr.to_ne_bytes());
-        data[4..8].copy_from_slice(&arch.to_ne_bytes());
-        for (index, arg) in args.iter().enumerate() {
-            let off = 16 + index * 8;
-            data[off..off + 8].copy_from_slice(&arg.to_ne_bytes());
-        }
-
-        let mut acc: u32 = 0;
-        let mut pc: usize = 0;
-        let mut steps = 0;
-        while pc < prog.len() {
-            steps += 1;
-            assert!(steps <= prog.len() + 1, "infinite loop in BPF program");
-            let insn = prog[pc];
-            match insn.code {
-                BPF_LD_W_ABS => {
-                    let off = insn.operand as usize;
-                    acc = u32::from_ne_bytes(data[off..off + 4].try_into().unwrap());
-                    pc += 1;
-                }
-                BPF_JMP_JA => {
-                    pc += 1 + insn.operand as usize;
-                }
-                BPF_JMP_JEQ_K => {
-                    pc += 1 + if acc == insn.operand {
-                        insn.jt as usize
-                    } else {
-                        insn.jf as usize
-                    };
-                }
-                BPF_JMP_JGE_K => {
-                    pc += 1 + if acc >= insn.operand {
-                        insn.jt as usize
-                    } else {
-                        insn.jf as usize
-                    };
-                }
-                BPF_JMP_JSET_K => {
-                    pc += 1 + if (acc & insn.operand) != 0 {
-                        insn.jt as usize
-                    } else {
-                        insn.jf as usize
-                    };
-                }
-                BPF_RET_K => return insn.operand,
-                other => panic!("unsupported BPF opcode 0x{other:x}"),
-            }
-        }
-        panic!("BPF program fell off end without RET");
-    }
-
-    #[test]
-    fn seccomp_blocks_wrong_arch_and_x32() {
-        let filter = PreparedSeccomp::build(false, false).unwrap();
-        let prog = filter.as_slice();
-
-        // Wrong architecture (e.g. i386 compat) -> KILL_PROCESS
-        assert_eq!(
-            eval_bpf(prog, 0x4000_0003, 1, [0; 6]),
-            SECCOMP_RET_KILL_PROCESS
-        );
-
-        // x32 ABI syscall bit on x86_64 -> KILL_PROCESS
-        if let Some(x32) = arch::X32_SYSCALL_BIT {
-            assert_eq!(
-                eval_bpf(prog, arch::EXPECTED_AUDIT_ARCH, x32 | 1, [0; 6]),
-                SECCOMP_RET_KILL_PROCESS
-            );
-        }
-    }
-
-    #[test]
-    fn seccomp_default_policy_enforces_network_subprocess_and_dangerous_syscalls() {
-        let filter = PreparedSeccomp::build(false, false).unwrap();
-        let prog = filter.as_slice();
-        let audit_arch = arch::EXPECTED_AUDIT_ARCH;
-
-        // Every always-denied syscall -> EPERM
-        for &nr in arch::ALWAYS_DENIED {
-            assert_eq!(
-                eval_bpf(prog, audit_arch, nr, [0; 6]),
-                RET_EPERM,
-                "syscall {nr}"
-            );
-        }
-
-        // Subprocess syscalls -> EPERM
-        for &nr in arch::SUBPROCESS_DENIED {
-            assert_eq!(
-                eval_bpf(prog, audit_arch, nr, [0; 6]),
-                RET_EPERM,
-                "syscall {nr}"
-            );
-        }
-
-        // Network syscalls -> EPERM
-        for &nr in arch::NETWORK_DENIED {
-            assert_eq!(
-                eval_bpf(prog, audit_arch, nr, [0; 6]),
-                RET_EPERM,
-                "syscall {nr}"
-            );
-        }
-
-        // clone3 -> ENOSYS (glibc pthread fallback)
-        assert_eq!(
-            eval_bpf(prog, audit_arch, arch::SYS_CLONE3, [0; 6]),
-            RET_ENOSYS
-        );
-
-        // clone with CLONE_THREAD -> ALLOW
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_CLONE,
-                [u64::from(CLONE_THREAD), 0, 0, 0, 0, 0]
-            ),
-            SECCOMP_RET_ALLOW
-        );
-
-        // clone without CLONE_THREAD (fork-like) -> EPERM
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_CLONE,
-                [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]
-            ),
-            RET_EPERM
-        );
-
-        // clone with CLONE_THREAD | CLONE_NEWUSER -> EPERM
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_CLONE,
-                [u64::from(CLONE_THREAD | CLONE_NEWUSER), 0, 0, 0, 0, 0]
-            ),
-            RET_EPERM
-        );
-
-        // clone with high bits set -> EPERM
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_CLONE,
-                [(1u64 << 32) | u64::from(CLONE_THREAD), 0, 0, 0, 0, 0]
-            ),
-            RET_EPERM
-        );
-
-        // socketpair(AF_UNIX) -> ALLOW, socketpair(AF_INET) -> EPERM
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_SOCKETPAIR,
-                [u64::from(AF_UNIX_U32), 0, 0, 0, 0, 0]
-            ),
-            SECCOMP_RET_ALLOW
-        );
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_SOCKETPAIR,
-                [libc::AF_INET as u64, 0, 0, 0, 0, 0]
-            ),
-            RET_EPERM
-        );
-
-        // clone with CLONE_NEWTIME -> EPERM
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_CLONE,
-                [u64::from(CLONE_THREAD | CLONE_NEWTIME), 0, 0, 0, 0, 0]
-            ),
-            RET_EPERM
-        );
-
-        // prctl(PR_SET_PDEATHSIG / PR_SET_DUMPABLE / PR_SET_PTRACER) -> EPERM; benign prctl -> ALLOW
-        for blocked_op in [PR_SET_PDEATHSIG, PR_SET_DUMPABLE, PR_SET_PTRACER] {
-            assert_eq!(
-                eval_bpf(
-                    prog,
-                    audit_arch,
-                    arch::SYS_PRCTL,
-                    [u64::from(blocked_op), 0, 0, 0, 0, 0]
-                ),
-                RET_EPERM,
-                "prctl op {blocked_op:#x} must be EPERM"
-            );
-        }
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_PRCTL,
-                [(1u64 << 32) | u64::from(PR_SET_PDEATHSIG), 0, 0, 0, 0, 0]
-            ),
-            RET_EPERM
-        );
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_PRCTL,
-                [libc::PR_GET_NO_NEW_PRIVS as u64, 0, 0, 0, 0, 0]
-            ),
-            SECCOMP_RET_ALLOW
-        );
-
-        // Normal read/write/execve allowed
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                u32::try_from(libc::SYS_read).unwrap(),
-                [0; 6]
-            ),
-            SECCOMP_RET_ALLOW
-        );
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                u32::try_from(libc::SYS_execve).unwrap(),
-                [0; 6]
-            ),
-            SECCOMP_RET_ALLOW
-        );
-    }
-
-    #[test]
-    fn seccomp_allows_prlimit64_only_on_the_calling_process() {
-        let prlimit64 = u32::try_from(libc::SYS_prlimit64).unwrap();
-        for (allow_network, allow_subprocess) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let filter = PreparedSeccomp::build(allow_network, allow_subprocess).unwrap();
-            for (pid, expected) in [
-                (0, SECCOMP_RET_ALLOW),
-                (1234, RET_EPERM),
-                (1 << 32, RET_EPERM),
-                (u64::MAX, RET_EPERM),
-            ] {
-                assert_eq!(
-                    eval_bpf(
-                        filter.as_slice(),
-                        arch::EXPECTED_AUDIT_ARCH,
-                        prlimit64,
-                        [pid, 0, 0, 0, 0, 0]
-                    ),
-                    expected,
-                    "pid={pid:#x} allow_network={allow_network} allow_subprocess={allow_subprocess}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn seccomp_allow_network_and_subprocess_still_blocks_escape_syscalls() {
-        let filter = PreparedSeccomp::build(true, true).unwrap();
-        let prog = filter.as_slice();
-        let audit_arch = arch::EXPECTED_AUDIT_ARCH;
-
-        // Always-denied escape syscalls STILL blocked
-        for &nr in arch::ALWAYS_DENIED {
-            assert_eq!(
-                eval_bpf(prog, audit_arch, nr, [0; 6]),
-                RET_EPERM,
-                "syscall {nr}"
-            );
-        }
-        // clone with namespace flag STILL blocked
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_CLONE,
-                [u64::from(CLONE_NEWNET), 0, 0, 0, 0, 0]
-            ),
-            RET_EPERM
-        );
-        // clone without CLONE_THREAD (fork) now allowed
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                arch::SYS_CLONE,
-                [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]
-            ),
-            SECCOMP_RET_ALLOW
-        );
-        // socket now allowed
-        assert_eq!(
-            eval_bpf(
-                prog,
-                audit_arch,
-                u32::try_from(libc::SYS_socket).unwrap(),
-                [libc::AF_INET as u64, 0, 0, 0, 0, 0]
-            ),
-            SECCOMP_RET_ALLOW
-        );
-    }
-}
+mod tests;

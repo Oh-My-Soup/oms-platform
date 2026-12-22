@@ -127,7 +127,8 @@ impl StdioConfig {
 ///
 /// Defaults are strictly minimal:
 /// - `read_only_paths`: empty (zero workspace filesystem access; tools use Host Capability Broker)
-/// - `read_write_paths`: empty
+/// - `executable_paths`: empty
+/// - `read_write_paths`: empty (metadata changes are denied too)
 /// - `allow_network`: `false` (seccomp-BPF + Landlock ABI v4+ TCP denial)
 /// - `allow_subprocess`: `false` (seccomp-BPF denies `fork`/`vfork`/`execveat`/non-thread `clone`)
 /// - `allowed_env`: empty (`env_clear()`)
@@ -144,12 +145,36 @@ pub struct ConfinementPolicy {
     pub exec_path: PathBuf,
     /// Explicitly authorized read-only filesystem roots or files (empty by default).
     pub read_only_paths: Vec<PathBuf>,
+    /// Filesystem roots or files that may be read and executed (empty by default). A path that is
+    /// also in `read_write_paths` gets all three rights.
+    #[serde(default)]
+    pub executable_paths: Vec<PathBuf>,
     /// Explicitly authorized read-write filesystem roots or files (empty by default).
+    ///
+    /// While it is empty, all changes of mode, owner, timestamps and extended attributes are
+    /// denied. Otherwise Landlock cannot limit such changes to these paths, so the process can
+    /// make them wherever the user can.
     pub read_write_paths: Vec<PathBuf>,
     /// Whether network socket syscalls are permitted (default `false`).
     pub allow_network: bool,
+    /// Whether `allow_network` also permits local `AF_UNIX` sockets (default `true`). Local
+    /// services such as D-Bus can start programs outside the sandbox.
+    #[serde(default = "default_true")]
+    pub allow_unix_sockets: bool,
     /// Whether spawning child processes is permitted (default `false`).
+    ///
+    /// Such a process may also use named pipes in its writable directories and connected socket
+    /// pairs.
     pub allow_subprocess: bool,
+    /// Whether the processes may form process groups of their own (default `false`), as
+    /// `timeout` and job control do. The child then leads a new session, and killing it kills
+    /// every process in that session.
+    #[serde(default)]
+    pub allow_process_groups: bool,
+    /// Whether `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom` can be read
+    /// and written (default `false`).
+    #[serde(default)]
+    pub allow_standard_devices: bool,
     /// Process resource limits enforced via `setrlimit`.
     pub rlimits: ResourceLimits,
     /// Explicit environment variable allowlist; all parent env vars are cleared first.
@@ -169,6 +194,10 @@ pub struct ConfinementPolicy {
     pub allow_proc_self_status: bool,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 impl ConfinementPolicy {
     /// Construct a minimal fail-closed confinement policy for `exec_path` bound to
     /// `authorization_domain_id`.
@@ -176,9 +205,13 @@ impl ConfinementPolicy {
         Self {
             exec_path: exec_path.into(),
             read_only_paths: Vec::new(),
+            executable_paths: Vec::new(),
             read_write_paths: Vec::new(),
             allow_network: false,
+            allow_unix_sockets: true,
             allow_subprocess: false,
+            allow_process_groups: false,
+            allow_standard_devices: false,
             rlimits: ResourceLimits::default(),
             allowed_env: Vec::new(),
             authorization_domain_id: authorization_domain_id.into(),
@@ -197,6 +230,12 @@ impl ConfinementPolicy {
     /// Authorize multiple read-only files or directory hierarchies.
     pub fn with_read_only_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         self.read_only_paths.extend(paths);
+        self
+    }
+
+    /// Authorize files or directory hierarchies that may be read and executed.
+    pub fn with_executable_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.executable_paths.extend(paths);
         self
     }
 
@@ -232,9 +271,27 @@ impl ConfinementPolicy {
         self
     }
 
+    /// Configure whether network access includes local `AF_UNIX` sockets.
+    pub fn with_allow_unix_sockets(mut self, allow: bool) -> Self {
+        self.allow_unix_sockets = allow;
+        self
+    }
+
     /// Configure whether subprocess spawning syscalls are permitted.
     pub fn with_allow_subprocess(mut self, allow: bool) -> Self {
         self.allow_subprocess = allow;
+        self
+    }
+
+    /// Configure whether the processes may form process groups of their own.
+    pub fn with_allow_process_groups(mut self, allow: bool) -> Self {
+        self.allow_process_groups = allow;
+        self
+    }
+
+    /// Configure whether the standard devices, such as `/dev/null`, can be used.
+    pub fn with_allow_standard_devices(mut self, allow: bool) -> Self {
+        self.allow_standard_devices = allow;
         self
     }
 
