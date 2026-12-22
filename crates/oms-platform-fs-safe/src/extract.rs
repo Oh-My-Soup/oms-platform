@@ -73,7 +73,7 @@ pub type ArchiveLimits = ExtractLimits;
 /// [`inspect_tar_gz_entries_bounded`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TarEntryMeta {
-    /// Raw entry path declared by the tar / PAX / GNU LongName header.
+    /// Raw entry path declared by the tar / PAX / GNU `LongName` header.
     pub raw_path: String,
     /// Strictly validated canonical relative path (`/`-separated, no trailing `/`).
     pub normalized_rel_path: String,
@@ -150,7 +150,7 @@ struct ValidatedEntry {
 /// anything to disk.
 ///
 /// Uses the same bounded gzip stream (`BoundedGzipStream`) and strict POSIX
-/// USTAR / PAX / GNU LongName parser (`StrictTarReader`, including its 64 KiB
+/// USTAR / PAX / GNU `LongName` parser (`StrictTarReader`, including its 64 KiB
 /// PAX cap) as [`extract_tar_gz_confined`], enforcing decompression ceilings,
 /// entry type allowlisting, lexical path containment, reserved metadata name
 /// blocking, case-collision detection, and entry/file/total size limits before
@@ -163,10 +163,10 @@ pub fn inspect_tar_gz_entries_bounded<R: Read>(
     let n = loop {
         match reader.read(&mut first) {
             Ok(n) => break n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
                 return Err(FsSafeError::InvalidArchive {
-                    reason: format!("gzip/tar stream error: {e}"),
+                    reason: format!("gzip/tar stream error: {error}"),
                 });
             }
         }
@@ -215,6 +215,10 @@ pub fn extract_tar_gz_confined(
     extract_tar_gz_confined_with_strategy(tar_gz_bytes, dest_root, limits, OpenStrategy::Auto)
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "mirrors the by-value signature of the public extract_tar_gz_confined"
+)]
 pub(crate) fn extract_tar_gz_confined_with_strategy(
     tar_gz_bytes: &[u8],
     dest_root: &Path,
@@ -238,14 +242,22 @@ pub(crate) fn extract_tar_gz_confined_with_strategy(
             create_root_dir_strict(dest_root, 0o700)?;
             created_root = true;
             let opened = match open_root_with_strategy(dest_root, strategy) {
-                Ok(r) => r,
+                Ok(reopened) => reopened,
                 Err(err) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup; the open error is returned"
+                    )]
                     let _ = remove_empty_dir_strict(dest_root);
                     return Err(err);
                 }
             };
             if let Err(err) = fchmod_fd(opened.root_fd(), 0o700, &dest_root.display().to_string()) {
                 drop(opened);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup; the fchmod error is returned"
+                )]
                 let _ = remove_empty_dir_strict(dest_root);
                 return Err(err);
             }
@@ -261,6 +273,10 @@ pub(crate) fn extract_tar_gz_confined_with_strategy(
             rollback.undo(&root);
             drop(root);
             if created_root {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort rollback; the extraction error is returned"
+                )]
                 let _ = remove_empty_dir_strict(dest_root);
             }
             Err(err)
@@ -294,12 +310,12 @@ fn validate_archive_pass<R: Read>(
     let extra_reserved_lower: Vec<String> = limits
         .extra_reserved_names
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|name| name.to_ascii_lowercase())
         .collect();
 
     loop {
         let header = match reader.next_header() {
-            Ok(Some(h)) => h,
+            Ok(Some(next)) => next,
             Ok(None) => break,
             Err(err) => return Err(remap_stream_bomb(err, max_stream_bytes)),
         };
@@ -403,7 +419,10 @@ fn validate_entry_header(
 
     for comp in &components {
         let lower = comp.to_ascii_lowercase();
-        if is_reserved_metadata_component(comp) || extra_reserved_lower.iter().any(|r| r == &lower)
+        if is_reserved_metadata_component(comp)
+            || extra_reserved_lower
+                .iter()
+                .any(|reserved| reserved == &lower)
         {
             return Err(FsSafeError::ReservedMetadataPath {
                 path: components.join("/"),
@@ -463,10 +482,14 @@ fn extract_pass(
                 dirs_extracted += 1;
             }
             TarEntryKind::File => {
-                let (leaf, parents) = expected
-                    .components
-                    .split_last()
-                    .expect("validated entry always has >= 1 component");
+                let (leaf, parents) =
+                    expected
+                        .components
+                        .split_last()
+                        .ok_or_else(|| FsSafeError::InvalidPath {
+                            path: expected.canonical_path.clone(),
+                            reason: "path components must not be empty".to_owned(),
+                        })?;
                 let parent_fd = if parents.is_empty() {
                     None
                 } else {
@@ -580,7 +603,10 @@ fn ensure_dir_chain_confined(
         current = Some(opened);
     }
 
-    Ok(current.expect("ensure_dir_chain_confined called with non-empty components"))
+    current.ok_or_else(|| FsSafeError::InvalidPath {
+        path: String::new(),
+        reason: "path components must not be empty".to_owned(),
+    })
 }
 
 fn remap_stream_bomb(err: FsSafeError, max_stream_bytes: u64) -> FsSafeError {
@@ -622,7 +648,7 @@ impl RollbackLog {
             let mut ok = true;
             for comp in parents {
                 let parent_ref = current.as_ref().map_or_else(|| root.root_fd(), AsFd::as_fd);
-                match open_component_confined(
+                if let Ok(fd) = open_component_confined(
                     parent_ref,
                     comp,
                     libc::O_RDONLY | libc::O_DIRECTORY,
@@ -630,15 +656,18 @@ impl RollbackLog {
                     comp,
                     root.strategy(),
                 ) {
-                    Ok(fd) => current = Some(fd),
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
+                    current = Some(fd);
+                } else {
+                    ok = false;
+                    break;
                 }
             }
             if ok {
                 let parent_ref = current.as_ref().map_or_else(|| root.root_fd(), AsFd::as_fd);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort rollback; remaining entries are still undone and the caller returns the extraction error"
+                )]
                 let _ = unlink_component_confined(parent_ref, leaf, *is_dir);
             }
         }

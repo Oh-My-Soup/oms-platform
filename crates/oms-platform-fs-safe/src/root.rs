@@ -187,7 +187,10 @@ impl ConfinedRoot {
         let components = validate_relative_path(rel)?;
         let (leaf, parents) = components
             .split_last()
-            .expect("validate_relative_path guarantees non-empty components");
+            .ok_or_else(|| FsSafeError::InvalidPath {
+                path: rel.to_owned(),
+                reason: "path must not be empty".to_owned(),
+            })?;
 
         let parent_fd = if parents.is_empty() {
             None
@@ -213,7 +216,10 @@ impl ConfinedRoot {
         let components = validate_relative_path(rel)?;
         let (leaf, parents) = components
             .split_last()
-            .expect("validate_relative_path guarantees non-empty components");
+            .ok_or_else(|| FsSafeError::InvalidPath {
+                path: rel.to_owned(),
+                reason: "path must not be empty".to_owned(),
+            })?;
 
         let parent_fd = if parents.is_empty() {
             None
@@ -272,6 +278,9 @@ impl ConfinedRoot {
             }
             current = Some(next);
         }
-        Ok(current.expect("traverse_dirs called with non-empty components"))
+        current.ok_or_else(|| FsSafeError::InvalidPath {
+            path: full_path.to_owned(),
+            reason: "path must not be empty".to_owned(),
+        })
     }
 }

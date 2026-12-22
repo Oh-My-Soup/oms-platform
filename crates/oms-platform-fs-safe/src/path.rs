@@ -55,13 +55,17 @@ pub fn validate_relative_path(rel: &str) -> Result<Vec<String>, FsSafeError> {
             reason: format!("path exceeds maximum length of {MAX_PATH_BYTES} bytes"),
         });
     }
-    if rel.as_bytes().iter().any(|&b| b == 0) {
+    if rel.as_bytes().contains(&0) {
         return Err(FsSafeError::InvalidPath {
             path: rel.replace('\0', "\\0"),
             reason: "path must not contain NUL bytes".to_owned(),
         });
     }
-    if rel.as_bytes().iter().any(|&b| b < 0x20 || b == 0x7f) {
+    if rel
+        .as_bytes()
+        .iter()
+        .any(|&byte| byte < 0x20 || byte == 0x7f)
+    {
         return Err(FsSafeError::InvalidPath {
             path: rel.to_owned(),
             reason: "path must not contain ASCII control characters".to_owned(),
@@ -204,13 +208,13 @@ impl CaseCollisionTracker {
 
     /// Registers a validated regular-file path and its implied ancestor directories.
     pub fn insert_file(&mut self, components: &[String]) -> Result<(), FsSafeError> {
-        if components.is_empty() {
+        let Some((_, ancestors)) = components.split_last() else {
             return Err(FsSafeError::InvalidPath {
                 path: String::new(),
                 reason: "path components must not be empty".to_owned(),
             });
-        }
-        self.register_ancestors(&components[..components.len() - 1])?;
+        };
+        self.register_ancestors(ancestors)?;
 
         let canonical = components.join("/");
         let folded = normalize_case_fold_key(components);
@@ -245,13 +249,13 @@ impl CaseCollisionTracker {
     /// Registers a validated explicit directory path and its implied ancestor
     /// directories.
     pub fn insert_dir(&mut self, components: &[String]) -> Result<(), FsSafeError> {
-        if components.is_empty() {
+        let Some((_, ancestors)) = components.split_last() else {
             return Err(FsSafeError::InvalidPath {
                 path: String::new(),
                 reason: "path components must not be empty".to_owned(),
             });
-        }
-        self.register_ancestors(&components[..components.len() - 1])?;
+        };
+        self.register_ancestors(ancestors)?;
 
         let canonical = components.join("/");
         let folded = normalize_case_fold_key(components);
@@ -290,6 +294,10 @@ impl CaseCollisionTracker {
 
     fn register_ancestors(&mut self, ancestors: &[String]) -> Result<(), FsSafeError> {
         for depth in 1..=ancestors.len() {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "the loop range keeps depth at or below ancestors.len()"
+            )]
             let prefix = &ancestors[..depth];
             let canonical = prefix.join("/");
             let folded = normalize_case_fold_key(prefix);
@@ -321,8 +329,7 @@ impl CaseCollisionTracker {
 }
 
 fn has_windows_drive_prefix(rel: &str) -> bool {
-    let bytes = rel.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    matches!(rel.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
 fn is_windows_reserved_device_name(component: &str) -> bool {

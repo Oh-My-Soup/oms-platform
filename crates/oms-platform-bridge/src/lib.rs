@@ -295,7 +295,7 @@ pub fn verify_manifest_integrity() -> bool {
         for patch in spec.required_patches {
             if !REQUIRED_VENDOR_PATCHES
                 .iter()
-                .any(|p| p.crate_name == *patch)
+                .any(|candidate| candidate.crate_name == *patch)
             {
                 return false;
             }
@@ -322,7 +322,7 @@ mod tests {
         assert!(
             !REQUIRED_VENDOR_PATCHES
                 .iter()
-                .any(|p| p.crate_name == "napi")
+                .any(|patch| patch.crate_name == "napi")
         );
     }
 

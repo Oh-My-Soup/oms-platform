@@ -1,13 +1,13 @@
-//! Strict, zero-unsafe POSIX USTAR + PAX (`x`/`g`) + GNU LongName (`L`)
+//! Strict, zero-unsafe POSIX USTAR + PAX (`x`/`g`) + GNU `LongName` (`L`)
 //! streaming tar parser designed for untrusted archives.
 //!
 //! Security properties:
 //! - Rejects corrupt header checksums and truncated headers/payloads.
 //! - Rejects symlinks (`2`), hardlinks (`1`), char/block devices (`3`/`4`),
-//!   FIFOs (`6`), GNU LongLink (`K`), sparse files (`S`), and any unknown
+//!   FIFOs (`6`), GNU `LongLink` (`K`), sparse files (`S`), and any unknown
 //!   typeflag (fail-closed).
 //! - Rejects non-empty `linkname` / PAX `linkpath` fields on regular entries.
-//! - Bounds PAX extended headers (64 KiB) and GNU LongName metadata to prevent
+//! - Bounds PAX extended headers (64 KiB) and GNU `LongName` metadata to prevent
 //!   metadata allocation bombs.
 
 use std::io::{self, Read};
@@ -119,7 +119,7 @@ impl<R: Read> StrictTarReader<R> {
                             observed: raw_header_size,
                         });
                     }
-                    let data = read_exact_vec(&mut self.inner, raw_header_size as usize)?;
+                    let data = read_exact_vec(&mut self.inner, raw_header_size)?;
                     skip_padding(&mut self.inner, raw_header_size)?;
                     pending_pax = Some(parse_pax_records(&data, false)?);
                 }
@@ -131,7 +131,7 @@ impl<R: Read> StrictTarReader<R> {
                             observed: raw_header_size,
                         });
                     }
-                    let data = read_exact_vec(&mut self.inner, raw_header_size as usize)?;
+                    let data = read_exact_vec(&mut self.inner, raw_header_size)?;
                     skip_padding(&mut self.inner, raw_header_size)?;
                     // Global headers must not inject path/linkpath/size overrides.
                     let _ = parse_pax_records(&data, true)?;
@@ -150,7 +150,7 @@ impl<R: Read> StrictTarReader<R> {
                             observed: raw_header_size,
                         });
                     }
-                    let mut data = read_exact_vec(&mut self.inner, raw_header_size as usize)?;
+                    let mut data = read_exact_vec(&mut self.inner, raw_header_size)?;
                     skip_padding(&mut self.inner, raw_header_size)?;
                     if data.last() == Some(&0) {
                         data.pop();
@@ -206,8 +206,8 @@ impl<R: Read> StrictTarReader<R> {
                     let pax = pending_pax.take();
                     let gnu = pending_gnu_name.take();
 
-                    let pax_has_link = pax.as_ref().is_some_and(|p| p.has_linkpath);
-                    let pax_size = pax.as_ref().and_then(|p| p.size);
+                    let pax_has_link = pax.as_ref().is_some_and(|overrides| overrides.has_linkpath);
+                    let pax_size = pax.as_ref().and_then(|overrides| overrides.size);
                     let resolved_path = resolve_entry_path(pax, gnu, header_path);
 
                     if !linkname.is_empty() || pax_has_link {
@@ -262,13 +262,20 @@ impl<R: Read> StrictTarReader<R> {
         let mut buf = [0u8; 16 * 1024];
         while remaining > 0 {
             let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "to_read is capped at buf.len() on the line above"
+            )]
             let n = read_some(&mut self.inner, &mut buf[..to_read])?;
             if n == 0 {
                 return Err(FsSafeError::InvalidArchive {
                     reason: "unexpected EOF while reading tar entry payload".to_owned(),
                 });
             }
-            sink(&buf[..n])?;
+            let chunk = buf.get(..n).ok_or_else(|| FsSafeError::InvalidArchive {
+                reason: "tar stream reported more bytes than requested".to_owned(),
+            })?;
+            sink(chunk)?;
             remaining -= n as u64;
             self.pending_skip = self.pending_skip.saturating_sub(n as u64);
         }
@@ -289,11 +296,11 @@ impl<R: Read> StrictTarReader<R> {
 }
 
 fn resolve_entry_path(pax: Option<PaxOverrides>, gnu: Option<String>, ustar: String) -> String {
-    if let Some(p) = pax.and_then(|p| p.path) {
-        return p;
+    if let Some(path) = pax.and_then(|overrides| overrides.path) {
+        return path;
     }
-    if let Some(g) = gnu {
-        return g;
+    if let Some(long_name) = gnu {
+        return long_name;
     }
     ustar
 }
@@ -310,6 +317,10 @@ fn read_block(
 ) -> Result<BlockRead, FsSafeError> {
     let mut offset = 0;
     while offset < TAR_BLOCK_SIZE {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the loop condition keeps offset below TAR_BLOCK_SIZE, the length of buf"
+        )]
         let n = read_some(reader, &mut buf[offset..])?;
         if n == 0 {
             if offset == 0 {
@@ -321,7 +332,7 @@ fn read_block(
         }
         offset += n;
     }
-    if buf.iter().all(|&b| b == 0) {
+    if buf.iter().all(|&byte| byte == 0) {
         Ok(BlockRead::AllZero)
     } else {
         Ok(BlockRead::Data)
@@ -333,15 +344,15 @@ fn verify_checksum(block: &[u8; TAR_BLOCK_SIZE]) -> Result<(), FsSafeError> {
     let mut unsigned_sum: u64 = 0;
     let mut signed_sum: i64 = 0;
     for (idx, &byte) in block.iter().enumerate() {
-        let b = if (148..156).contains(&idx) {
+        let counted = if (148..156).contains(&idx) {
             b' '
         } else {
             byte
         };
-        unsigned_sum += u64::from(b);
-        signed_sum += i64::from(b as i8);
+        unsigned_sum += u64::from(counted);
+        signed_sum += i64::from(counted.cast_signed());
     }
-    if unsigned_sum == expected || (signed_sum >= 0 && signed_sum as u64 == expected) {
+    if unsigned_sum == expected || u64::try_from(signed_sum) == Ok(expected) {
         Ok(())
     } else {
         Err(FsSafeError::InvalidArchive {
@@ -353,26 +364,26 @@ fn verify_checksum(block: &[u8; TAR_BLOCK_SIZE]) -> Result<(), FsSafeError> {
 }
 
 pub(crate) fn parse_tar_number(field: &[u8]) -> Result<u64, FsSafeError> {
-    if field.is_empty() {
+    let Some((&lead, tail)) = field.split_first() else {
         return Err(FsSafeError::InvalidArchive {
             reason: "empty numeric tar header field".to_owned(),
         });
-    }
+    };
     // GNU base-256 positive integer encoding (MSB set on first byte).
-    if field[0] & 0x80 != 0 {
-        if field[0] & 0x40 != 0 {
+    if lead & 0x80 != 0 {
+        if lead & 0x40 != 0 {
             return Err(FsSafeError::InvalidArchive {
                 reason: "negative base-256 tar header value is not allowed".to_owned(),
             });
         }
-        let mut acc: u64 = u64::from(field[0] & 0x7f);
-        for &b in &field[1..] {
+        let mut acc: u64 = u64::from(lead & 0x7f);
+        for &byte in tail {
             acc = acc
                 .checked_mul(256)
                 .ok_or_else(|| FsSafeError::InvalidArchive {
                     reason: "base-256 tar header integer overflow".to_owned(),
                 })?
-                | u64::from(b);
+                | u64::from(byte);
         }
         return Ok(acc);
     }
@@ -380,18 +391,18 @@ pub(crate) fn parse_tar_number(field: &[u8]) -> Result<u64, FsSafeError> {
     let trimmed = field
         .iter()
         .copied()
-        .take_while(|&b| b != 0)
+        .take_while(|&byte| byte != 0)
         .collect::<Vec<_>>();
-    let s = std::str::from_utf8(&trimmed)
+    let digits = std::str::from_utf8(&trimmed)
         .map_err(|_| FsSafeError::InvalidArchive {
             reason: "non-UTF-8 numeric tar header field".to_owned(),
         })?
         .trim();
-    if s.is_empty() {
+    if digits.is_empty() {
         return Ok(0);
     }
-    u64::from_str_radix(s, 8).map_err(|_| FsSafeError::InvalidArchive {
-        reason: format!("invalid octal tar header field '{s}'"),
+    u64::from_str_radix(digits, 8).map_err(|_| FsSafeError::InvalidArchive {
+        reason: format!("invalid octal tar header field '{digits}'"),
     })
 }
 
@@ -408,57 +419,55 @@ fn parse_ustar_path(block: &[u8; TAR_BLOCK_SIZE]) -> Result<String, FsSafeError>
 }
 
 fn parse_nul_terminated_str(bytes: &[u8], field: &str) -> Result<String, FsSafeError> {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let s = std::str::from_utf8(&bytes[..end]).map_err(|_| FsSafeError::InvalidArchive {
+    let value = bytes.split(|&byte| byte == 0).next().unwrap_or(bytes);
+    let text = std::str::from_utf8(value).map_err(|_| FsSafeError::InvalidArchive {
         reason: format!("tar header field '{field}' is not valid UTF-8"),
     })?;
-    Ok(s.to_owned())
+    Ok(text.to_owned())
 }
 
 fn parse_pax_records(data: &[u8], is_global: bool) -> Result<PaxOverrides, FsSafeError> {
     let mut overrides = PaxOverrides::default();
-    let mut pos = 0;
-    while pos < data.len() {
-        let rest = &data[pos..];
-        let space =
-            rest.iter()
-                .position(|&b| b == b' ')
-                .ok_or_else(|| FsSafeError::InvalidArchive {
-                    reason: "malformed PAX record (missing length delimiter)".to_owned(),
-                })?;
-        let len_str =
-            std::str::from_utf8(&rest[..space]).map_err(|_| FsSafeError::InvalidArchive {
-                reason: "non-UTF-8 PAX record length".to_owned(),
-            })?;
+    let out_of_bounds = || FsSafeError::InvalidArchive {
+        reason: "PAX record length out of bounds".to_owned(),
+    };
+    let mut rest = data;
+    while !rest.is_empty() {
+        let mut len_and_body = rest.splitn(2, |&byte| byte == b' ');
+        let (Some(len_bytes), Some(_)) = (len_and_body.next(), len_and_body.next()) else {
+            return Err(FsSafeError::InvalidArchive {
+                reason: "malformed PAX record (missing length delimiter)".to_owned(),
+            });
+        };
+        let space = len_bytes.len();
+        let len_str = std::str::from_utf8(len_bytes).map_err(|_| FsSafeError::InvalidArchive {
+            reason: "non-UTF-8 PAX record length".to_owned(),
+        })?;
         let record_len: usize = len_str.parse().map_err(|_| FsSafeError::InvalidArchive {
             reason: format!("invalid PAX record length '{len_str}'"),
         })?;
-        if record_len <= space + 2
-            || pos
-                .checked_add(record_len)
-                .is_none_or(|end| end > data.len())
-        {
-            return Err(FsSafeError::InvalidArchive {
-                reason: "PAX record length out of bounds".to_owned(),
-            });
+        if record_len <= space + 2 {
+            return Err(out_of_bounds());
         }
-        let record = &data[pos..pos + record_len];
-        if record.last() != Some(&b'\n') {
+        let (record, remainder) = rest
+            .split_at_checked(record_len)
+            .ok_or_else(out_of_bounds)?;
+        let Some(record_body) = record.strip_suffix(b"\n") else {
             return Err(FsSafeError::InvalidArchive {
                 reason: "PAX record missing trailing newline".to_owned(),
             });
-        }
-        let kv = &record[space + 1..record_len - 1];
-        let eq = kv
-            .iter()
-            .position(|&b| b == b'=')
-            .ok_or_else(|| FsSafeError::InvalidArchive {
+        };
+        let key_value = record_body.get(space + 1..).ok_or_else(out_of_bounds)?;
+        let mut key_and_value = key_value.splitn(2, |&byte| byte == b'=');
+        let (Some(key_bytes), Some(value_bytes)) = (key_and_value.next(), key_and_value.next())
+        else {
+            return Err(FsSafeError::InvalidArchive {
                 reason: "malformed PAX record (missing '=')".to_owned(),
-            })?;
-        let key = std::str::from_utf8(&kv[..eq]).map_err(|_| FsSafeError::InvalidArchive {
+            });
+        };
+        let key = std::str::from_utf8(key_bytes).map_err(|_| FsSafeError::InvalidArchive {
             reason: "non-UTF-8 PAX key".to_owned(),
         })?;
-        let value_bytes = &kv[eq + 1..];
 
         match key {
             "path" => {
@@ -504,7 +513,7 @@ fn parse_pax_records(data: &[u8], is_global: bool) -> Result<PaxOverrides, FsSaf
             _ => {}
         }
 
-        pos += record_len;
+        rest = remainder;
     }
     Ok(overrides)
 }
@@ -533,6 +542,10 @@ fn skip_exact(reader: &mut impl Read, mut remaining: u64) -> Result<(), FsSafeEr
     let mut buf = [0u8; 8192];
     while remaining > 0 {
         let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "to_read is capped at buf.len() on the line above"
+        )]
         let n = read_some(reader, &mut buf[..to_read])?;
         if n == 0 {
             return Err(FsSafeError::InvalidArchive {
@@ -544,10 +557,17 @@ fn skip_exact(reader: &mut impl Read, mut remaining: u64) -> Result<(), FsSafeEr
     Ok(())
 }
 
-fn read_exact_vec(reader: &mut impl Read, len: usize) -> Result<Vec<u8>, FsSafeError> {
+fn read_exact_vec(reader: &mut impl Read, size: u64) -> Result<Vec<u8>, FsSafeError> {
+    let len = usize::try_from(size).map_err(|_| FsSafeError::InvalidArchive {
+        reason: format!("tar metadata size {size} is not addressable"),
+    })?;
     let mut out = vec![0u8; len];
     let mut offset = 0;
     while offset < len {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the loop condition keeps offset below len, the length of out"
+        )]
         let n = read_some(reader, &mut out[offset..])?;
         if n == 0 {
             return Err(FsSafeError::InvalidArchive {
@@ -563,17 +583,17 @@ fn read_some(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize, FsSafeErro
     loop {
         match reader.read(buf) {
             Ok(n) => return Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
                 // Propagated by BoundedStreamReader when the decompressed stream
                 // exceeds the hard streaming decompression bomb ceiling.
                 return Err(FsSafeError::InvalidArchive {
-                    reason: e.to_string(),
+                    reason: error.to_string(),
                 });
             }
-            Err(e) => {
+            Err(error) => {
                 return Err(FsSafeError::InvalidArchive {
-                    reason: format!("gzip/tar stream error: {e}"),
+                    reason: format!("gzip/tar stream error: {error}"),
                 });
             }
         }

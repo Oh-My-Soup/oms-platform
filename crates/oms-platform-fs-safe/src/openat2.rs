@@ -6,7 +6,10 @@
 //! This is the ONLY module in `oms-platform-fs-safe` permitted to contain
 //! `unsafe` blocks; the crate root enforces `#![deny(unsafe_code)]`.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "wraps the libc file descriptor, directory stream and openat2(2) system calls"
+)]
 
 use std::{
     ffi::{CStr, CString, OsStr},
@@ -149,9 +152,8 @@ pub(crate) fn open_self_dir_dup(
     path_label: &str,
     strategy: OpenStrategy,
 ) -> Result<OwnedFd, FsSafeError> {
-    let dot = CString::new(".").expect("static '.' contains no NUL");
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    open_cstr_confined(dir_fd, &dot, flags, 0, path_label, strategy)
+    open_cstr_confined(dir_fd, c".", flags, 0, path_label, strategy)
 }
 
 fn open_cstr_confined(
@@ -166,6 +168,10 @@ fn open_cstr_confined(
 
     #[cfg(target_os = "linux")]
     if strategy == OpenStrategy::Auto {
+        #[expect(
+            clippy::cast_sign_loss,
+            reason = "open_flags is a union of non-negative libc O_* bits"
+        )]
         let how = OpenHow {
             flags: open_flags as u64,
             // Linux openat2(2) requires `how.mode == 0` unless O_CREAT or
@@ -187,7 +193,7 @@ fn open_cstr_confined(
                     dir_fd.as_raw_fd(),
                     c_name.as_ptr(),
                     &raw const how,
-                    std::mem::size_of::<OpenHow>(),
+                    size_of::<OpenHow>(),
                 )
             }
         });
@@ -437,10 +443,14 @@ pub(crate) fn read_dir_fd_bounded(
         });
     }
 
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
     Ok((entries, truncated))
 }
 
+#[allow(
+    clippy::useless_conversion,
+    reason = "mode_t is u32 on Linux but u16 on macOS, iOS and FreeBSD"
+)]
 fn classify_stat(st: &libc::stat) -> StatInfo {
     let file_type = st.st_mode & libc::S_IFMT;
     let (kind, kind_label) = match file_type {
@@ -563,9 +573,9 @@ fn map_common_errno(err: io::Error, path: &str, context: &str) -> FsSafeError {
     }
 }
 
-fn retry_eintr(mut f: impl FnMut() -> libc::c_int) -> libc::c_int {
+fn retry_eintr(mut call: impl FnMut() -> libc::c_int) -> libc::c_int {
     loop {
-        let rc = f();
+        let rc = call();
         if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
             continue;
         }
@@ -574,9 +584,9 @@ fn retry_eintr(mut f: impl FnMut() -> libc::c_int) -> libc::c_int {
 }
 
 #[cfg(target_os = "linux")]
-fn retry_eintr_long(mut f: impl FnMut() -> libc::c_long) -> libc::c_long {
+fn retry_eintr_long(mut call: impl FnMut() -> libc::c_long) -> libc::c_long {
     loop {
-        let rc = f();
+        let rc = call();
         if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
             continue;
         }
@@ -629,7 +639,7 @@ pub(crate) fn raw_linux_openat2_probe(
     dir_fd: BorrowedFd<'_>,
     rel_path: &str,
 ) -> Result<OwnedFd, libc::c_int> {
-    let c_path = CString::new(rel_path).expect("probe path has no NUL");
+    let c_path = CString::new(rel_path).map_err(|_| libc::EINVAL)?;
     let how = OpenHow {
         flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
         mode: 0,
@@ -644,7 +654,7 @@ pub(crate) fn raw_linux_openat2_probe(
                 dir_fd.as_raw_fd(),
                 c_path.as_ptr(),
                 &raw const how,
-                std::mem::size_of::<OpenHow>(),
+                size_of::<OpenHow>(),
             )
         }
     });

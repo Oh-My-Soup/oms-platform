@@ -1,3 +1,5 @@
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
+
 use std::{
     fs,
     io::Write,
@@ -108,8 +110,8 @@ impl TarGzBuilder {
 
     fn push_pax_records(&mut self, records: &[(&str, &str)]) {
         let mut pax_body = Vec::new();
-        for (k, v) in records {
-            let tail = format!(" {k}={v}\n");
+        for (key, value) in records {
+            let tail = format!(" {key}={value}\n");
             let mut len = tail.len() + 1;
             loop {
                 let candidate = format!("{len}{tail}");
@@ -159,7 +161,7 @@ fn write_octal(field: &mut [u8], value: u64) {
 
 fn finalize_checksum(header: &mut [u8; TAR_BLOCK_SIZE]) {
     header[148..156].fill(b' ');
-    let sum: u64 = header.iter().map(|&b| u64::from(b)).sum();
+    let sum: u64 = header.iter().map(|&byte| u64::from(byte)).sum();
     let formatted = format!("{sum:06o}\0 ");
     header[148..156].copy_from_slice(formatted.as_bytes());
 }
@@ -173,7 +175,10 @@ fn assert_dir_is_empty(dir: &Path) {
         entries.is_empty(),
         "expected zero leftover artifacts in {}, found: {:?}",
         dir.display(),
-        entries.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+        entries
+            .iter()
+            .map(fs::DirEntry::file_name)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -402,7 +407,7 @@ fn run_confined_root_security_suite(use_fallback: bool) {
     assert_eq!(bounded.bytes.len(), 256);
     assert_eq!(bounded.total_size_bytes, 1024 * 1024);
     assert!(bounded.truncated);
-    assert!(bounded.bytes.iter().all(|&b| b == b'A'));
+    assert!(bounded.bytes.iter().all(|&byte| byte == b'A'));
 
     // 9. Exact-size read -> truncated == false
     let exact = root.read_file_bounded("hello.txt", 20).unwrap();
@@ -412,12 +417,15 @@ fn run_confined_root_security_suite(use_fallback: bool) {
 
     // 10. Listing root & subdir (bounded, symlink reported without dereference)
     let root_entries = root.list_dir_bounded("", 100).unwrap();
-    let names: Vec<_> = root_entries.iter().map(|e| e.name.as_str()).collect();
+    let names: Vec<_> = root_entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
     assert!(names.contains(&"hello.txt"));
     assert!(names.contains(&"sub"));
     let sym_info = root_entries
         .iter()
-        .find(|e| e.name == "hostname_link")
+        .find(|entry| entry.name == "hostname_link")
         .expect("hostname_link present");
     assert_eq!(sym_info.kind, EntryKind::Symlink);
     assert_eq!(sym_info.size_bytes, None);
@@ -818,20 +826,20 @@ fn stat_entry_inspects_without_following_symlinks() {
 
     let root = ConfinedRoot::open(tmp.path()).unwrap();
 
-    let f = root.stat_entry("dir/data.txt").unwrap();
-    assert_eq!(f.name, "data.txt");
-    assert_eq!(f.kind, EntryKind::File);
-    assert_eq!(f.size_bytes, Some(5));
+    let file = root.stat_entry("dir/data.txt").unwrap();
+    assert_eq!(file.name, "data.txt");
+    assert_eq!(file.kind, EntryKind::File);
+    assert_eq!(file.size_bytes, Some(5));
 
-    let d = root.stat_entry("dir").unwrap();
-    assert_eq!(d.name, "dir");
-    assert_eq!(d.kind, EntryKind::Directory);
-    assert_eq!(d.size_bytes, None);
+    let directory = root.stat_entry("dir").unwrap();
+    assert_eq!(directory.name, "dir");
+    assert_eq!(directory.kind, EntryKind::Directory);
+    assert_eq!(directory.size_bytes, None);
 
-    let l = root.stat_entry("dir/link").unwrap();
-    assert_eq!(l.name, "link");
-    assert_eq!(l.kind, EntryKind::Symlink);
-    assert_eq!(l.size_bytes, None);
+    let link = root.stat_entry("dir/link").unwrap();
+    assert_eq!(link.name, "link");
+    assert_eq!(link.kind, EntryKind::Symlink);
+    assert_eq!(link.size_bytes, None);
 }
 
 #[cfg(target_os = "linux")]
@@ -895,7 +903,7 @@ fn extract_real_gnu_tar_posix_and_gnu_longname_archives() {
         let bytes = fs::read(&tar_path).unwrap();
         let dest = tmp.path().join(format!("dest-{format}"));
         let report = extract_tar_gz_confined(&bytes, &dest, ExtractLimits::default())
-            .unwrap_or_else(|e| panic!("format={format} extraction failed: {e}"));
+            .unwrap_or_else(|error| panic!("format={format} extraction failed: {error}"));
         assert_eq!(report.files_extracted, 2);
 
         let root = ConfinedRoot::open(&dest).unwrap();
