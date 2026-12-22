@@ -356,8 +356,31 @@ impl PreparedSeccomp {
         }
     }
 
-    pub(crate) fn as_slice(&self) -> &[SockFilter] {
-        &self.insns
+    /// Install the filter on the calling process, which cannot remove it again.
+    ///
+    /// Only one system call and no allocation, so this can run between `fork` and `exec`. Fails
+    /// unless `PR_SET_NO_NEW_PRIVS` is set.
+    pub(crate) fn install_in_child(&self) -> io::Result<()> {
+        let len = u16::try_from(self.insns.len())
+            .map_err(|_| io::Error::from_raw_os_error(libc::E2BIG))?;
+        let prog = SockFprog {
+            len,
+            filter: self.insns.as_ptr(),
+        };
+        // SAFETY: `prog` is a live `#[repr(C)]` sock_fprog whose `filter` points to `len`
+        // initialized instructions of `self`, and the kernel copies them during the call.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                0usize,
+                &raw const prog,
+            )
+        };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
@@ -481,33 +504,6 @@ fn deny_ioctl_requests(builder: &mut BpfBuilder, inode_flags: bool, signal_owner
     }
     builder.ja(Label::Allow);
     builder.bind(Label::SkipIoctl);
-}
-
-/// Install a pre-assembled seccomp-BPF filter inside `pre_exec`.
-///
-/// # Safety
-/// - Async-signal-safe: performs zero heap allocations.
-/// - Caller MUST have already set `PR_SET_NO_NEW_PRIVS = 1`.
-pub(crate) unsafe fn install_in_pre_exec(insns: &[SockFilter]) -> Result<(), io::Error> {
-    let len = u16::try_from(insns.len()).map_err(|_| io::Error::from_raw_os_error(libc::E2BIG))?;
-    let prog = SockFprog {
-        len,
-        filter: insns.as_ptr(),
-    };
-    // SAFETY: `prog` is a live `#[repr(C)]` sock_fprog whose `filter` points to `len` initialized
-    // instructions borrowed from `insns`, and the kernel copies them during the call.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            SECCOMP_SET_MODE_FILTER,
-            0usize,
-            &raw const prog,
-        )
-    };
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

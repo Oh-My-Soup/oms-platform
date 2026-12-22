@@ -17,7 +17,7 @@ fn build(allow_network: bool, allow_subprocess: bool) -> PreparedSeccomp {
 
 /// Result of one syscall of the native architecture.
 fn eval_native(filter: &PreparedSeccomp, nr: u32, args: [u64; 6]) -> u32 {
-    eval_bpf(filter.as_slice(), arch::EXPECTED_AUDIT_ARCH, nr, args)
+    eval_bpf(&filter.insns, arch::EXPECTED_AUDIT_ARCH, nr, args)
 }
 
 /// Minimal classic-BPF VM over `struct seccomp_data` to verify every filter branch.
@@ -77,7 +77,7 @@ fn eval_bpf(prog: &[SockFilter], arch: u32, nr: u32, args: [u64; 6]) -> u32 {
 #[test]
 fn seccomp_blocks_wrong_arch_and_x32() {
     let filter = build(false, false);
-    let prog = filter.as_slice();
+    let prog = &filter.insns;
 
     // Wrong architecture (e.g. i386 compat) -> KILL_PROCESS
     assert_eq!(
@@ -97,7 +97,7 @@ fn seccomp_blocks_wrong_arch_and_x32() {
 #[test]
 fn seccomp_default_policy_enforces_network_subprocess_and_dangerous_syscalls() {
     let filter = build(false, false);
-    let prog = filter.as_slice();
+    let prog = &filter.insns;
     let audit_arch = arch::EXPECTED_AUDIT_ARCH;
 
     // Every always-denied syscall -> EPERM
@@ -276,7 +276,7 @@ fn seccomp_allows_prlimit64_only_on_the_calling_process() {
         ] {
             assert_eq!(
                 eval_bpf(
-                    filter.as_slice(),
+                    &filter.insns,
                     arch::EXPECTED_AUDIT_ARCH,
                     prlimit64,
                     [pid, 0, 0, 0, 0, 0]
@@ -291,7 +291,7 @@ fn seccomp_allows_prlimit64_only_on_the_calling_process() {
 #[test]
 fn seccomp_allow_network_and_subprocess_still_blocks_escape_syscalls() {
     let filter = build(true, true);
-    let prog = filter.as_slice();
+    let prog = &filter.insns;
     let audit_arch = arch::EXPECTED_AUDIT_ARCH;
 
     // Always-denied escape syscalls STILL blocked

@@ -125,24 +125,27 @@ fn spawn_in_new_session(program: &str, extra_flags: c_int) -> io::Result<()> {
         libc::c_short::try_from(POSIX_SPAWN_SETSID | extra_flags).map_err(io::Error::other)?;
     let mut attributes: libc::posix_spawnattr_t = ptr::null_mut();
     let mut pid = 0;
-    // SAFETY: `attributes` is initialized by the first call and destroyed by the last one. All
-    // strings are NUL-terminated, both lists end with a null pointer, and all outlive the calls.
-    unsafe {
-        to_result(libc::posix_spawnattr_init(&raw mut attributes))?;
-        let result = to_result(libc::posix_spawnattr_setflags(&raw mut attributes, flags))
-            .and_then(|()| {
-                to_result(libc::posix_spawn(
-                    &raw mut pid,
-                    program.as_ptr(),
-                    ptr::null(),
-                    &raw const attributes,
-                    arguments.as_mut_ptr(),
-                    environment.as_mut_ptr(),
-                ))
-            });
-        libc::posix_spawnattr_destroy(&raw mut attributes);
-        result
-    }
+    // SAFETY: `attributes` is live and writable for the whole call.
+    to_result(unsafe { libc::posix_spawnattr_init(&raw mut attributes) })?;
+    // SAFETY: `attributes` was initialized above.
+    let flags_set = unsafe { libc::posix_spawnattr_setflags(&raw mut attributes, flags) };
+    let result = to_result(flags_set).and_then(|()| {
+        // SAFETY: `attributes` was initialized above. All strings are NUL-terminated, both lists
+        // end with a null pointer, and all outlive the call.
+        to_result(unsafe {
+            libc::posix_spawn(
+                &raw mut pid,
+                program.as_ptr(),
+                ptr::null(),
+                &raw const attributes,
+                arguments.as_mut_ptr(),
+                environment.as_mut_ptr(),
+            )
+        })
+    });
+    // SAFETY: `attributes` was initialized above and is not used again.
+    unsafe { libc::posix_spawnattr_destroy(&raw mut attributes) };
+    result
 }
 
 fn clone_file(source: &str, target: &str) -> io::Result<()> {
@@ -188,12 +191,16 @@ fn attack_watcher() {
 
 /// What an ordinary program does: user record, random numbers, system facts and connected sockets.
 fn plain_program() {
-    // SAFETY: this program has one thread here, so the static record is not changed while it is
-    // read. A record that is not null has a NUL-terminated name.
-    let has_name = unsafe {
-        let record = libc::getpwuid(libc::getuid());
-        !record.is_null() && !CStr::from_ptr((*record).pw_name).is_empty()
-    };
+    // SAFETY: getuid takes no arguments and accesses no user memory.
+    let user = unsafe { libc::getuid() };
+    // SAFETY: getpwuid takes an integer. This program has one thread here, so nothing else changes
+    // the static record that it returns.
+    let record = unsafe { libc::getpwuid(user) };
+    // SAFETY: the record is null or valid, and stays unchanged as said above.
+    let has_name = unsafe { record.as_ref() }.is_some_and(|record| {
+        // SAFETY: a valid record has a NUL-terminated name.
+        !unsafe { CStr::from_ptr(record.pw_name) }.is_empty()
+    });
     println!("USER={has_name}");
     let mut random = [0_u8; 32];
     // SAFETY: `random` is live and writable for its whole length.

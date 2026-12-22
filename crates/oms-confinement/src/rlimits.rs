@@ -1,4 +1,4 @@
-//! Resource limit computation (parent-side) and async-signal-safe `setrlimit` in `pre_exec`.
+//! Resource limits: computed in the host, and set by the child between `fork` and `exec`.
 
 #![expect(
     unsafe_code,
@@ -14,16 +14,14 @@ type Resource = libc::__rlimit_resource_t;
 #[cfg(target_os = "macos")]
 type Resource = libc::c_int;
 
-/// Precomputed kernel `rlimit` entries ready for zero-allocation `setrlimit` inside `pre_exec`.
+/// The limits of a child, computed before the fork because the child must not allocate memory.
 ///
-/// `RLIMIT_NOFILE` is kept separate so it is applied *after* `landlock_restrict_self` closes
-/// `ruleset_fd` and right before `seccomp` + `execve`.
+/// `RLIMIT_NOFILE` is separate, because on Linux the child still opens descriptors after it has set
+/// the others.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreparedRlimits {
-    /// `(resource, rlimit)` pairs applied before Landlock restriction.
-    pre_entries: [Option<(Resource, libc::rlimit)>; 5],
-    /// `RLIMIT_NOFILE` applied after closing the Landlock ruleset FD.
-    nofile: Option<libc::rlimit>,
+    entries: [Option<(Resource, libc::rlimit)>; 5],
+    open_files: Option<libc::rlimit>,
 }
 
 impl PreparedRlimits {
@@ -45,53 +43,49 @@ impl PreparedRlimits {
             (libc::RLIMIT_CPU, "RLIMIT_CPU", limits.max_cpu_seconds),
             (libc::RLIMIT_NPROC, "RLIMIT_NPROC", limits.max_processes),
         ];
-        let mut pre_entries = [None; 5];
-        for (entry, (resource, name, requested)) in pre_entries.iter_mut().zip(requested_limits) {
+        let mut entries = [None; 5];
+        for (entry, (resource, name, requested)) in entries.iter_mut().zip(requested_limits) {
             if let Some(requested) = requested {
                 *entry = Some((resource, clamped_limit(resource, name, requested)?));
             }
         }
-
-        let nofile = limits
+        let open_files = limits
             .max_open_files
             .map(|requested| clamped_limit(libc::RLIMIT_NOFILE, "RLIMIT_NOFILE", requested))
             .transpose()?;
-
         Ok(Self {
-            pre_entries,
-            nofile,
+            entries,
+            open_files,
         })
     }
 
-    /// Apply non-NOFILE resource limits inside `pre_exec`.
+    /// Set every limit except the one for open files on the calling process.
     ///
-    /// # Safety
-    /// Async-signal-safe: performs zero heap allocations.
-    pub(crate) unsafe fn apply_pre_in_pre_exec(&self) -> Result<(), io::Error> {
-        for (resource, rl) in self.pre_entries.iter().flatten() {
-            // SAFETY: `rl` borrows an initialized `rlimit` that stays alive for the call, and
-            // setrlimit only reads it.
-            if unsafe { libc::setrlimit(*resource, rl) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
+    /// Only system calls and no allocation, so this can run between `fork` and `exec`.
+    pub(crate) fn apply_all_but_open_files(&self) -> io::Result<()> {
+        self.entries
+            .iter()
+            .flatten()
+            .try_for_each(|(resource, limit)| set_limit(*resource, limit))
     }
 
-    /// Apply `RLIMIT_NOFILE` inside `pre_exec` (called after `ruleset_fd` is closed).
+    /// Set the limit for open files on the calling process.
     ///
-    /// # Safety
-    /// Async-signal-safe: performs zero heap allocations.
-    pub(crate) unsafe fn apply_nofile_in_pre_exec(&self) -> Result<(), io::Error> {
-        if let Some(rl) = &self.nofile {
-            // SAFETY: `rl` borrows an initialized `rlimit` that stays alive for the call, and
-            // setrlimit only reads it.
-            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, rl) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
+    /// Only a system call and no allocation, so this can run between `fork` and `exec`.
+    pub(crate) fn apply_open_files(&self) -> io::Result<()> {
+        self.open_files
+            .iter()
+            .try_for_each(|limit| set_limit(libc::RLIMIT_NOFILE, limit))
     }
+}
+
+fn set_limit(resource: Resource, limit: &libc::rlimit) -> io::Result<()> {
+    // SAFETY: `limit` borrows an initialized `rlimit` that stays alive for the call, and setrlimit
+    // only reads it.
+    if unsafe { libc::setrlimit(resource, limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn query_limit(resource: Resource, name: &'static str) -> Result<libc::rlimit, ConfinementError> {

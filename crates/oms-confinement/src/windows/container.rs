@@ -194,11 +194,14 @@ fn has_folder(sid: &PackageSid) -> io::Result<bool> {
 ///
 /// Every unit of `text` up to the null must be readable.
 unsafe fn read_wide(text: *const u16) -> OsString {
-    let mut length = 0;
+    let mut end = text;
     // SAFETY: the caller guarantees that every unit up to the null can be read.
-    while unsafe { *text.add(length) } != 0 {
-        length += 1;
+    while unsafe { end.read() } != 0 {
+        // SAFETY: the unit at `end` is not the null, so the next one belongs to the string too.
+        end = unsafe { end.add(1) };
     }
+    // SAFETY: both pointers are in the same string, and `end` is not before `text`.
+    let length = unsafe { end.offset_from_unsigned(text) };
     // SAFETY: as above, `length` units can be read, and nothing changes them.
     OsString::from_wide(unsafe { std::slice::from_raw_parts(text, length) })
 }

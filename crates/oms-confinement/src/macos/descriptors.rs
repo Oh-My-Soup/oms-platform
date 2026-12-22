@@ -9,6 +9,7 @@ use std::{io, ptr};
 
 /// Room for descriptors that other threads open before the fork.
 const SPARE_ENTRIES: usize = 256;
+const ENTRY_BYTES: usize = size_of::<libc::proc_fdinfo>();
 
 /// Memory for the list of open descriptors. The child cannot allocate it itself.
 pub(super) struct DescriptorList {
@@ -19,10 +20,9 @@ impl DescriptorList {
     /// Reserve room for twice the descriptors that this process has now.
     pub(super) fn reserve() -> Self {
         // SAFETY: a null buffer of size 0 only asks for the size of the list.
-        let size = unsafe {
-            libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0)
-        };
-        let open = usize::try_from(size).unwrap_or(0) / size_of::<libc::proc_fdinfo>();
+        let size =
+            unsafe { libc::proc_pidinfo(own_pid(), libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
+        let open = usize::try_from(size).unwrap_or(0) / ENTRY_BYTES;
         let entries = vec![
             libc::proc_fdinfo {
                 proc_fd: 0,
@@ -48,7 +48,7 @@ impl DescriptorList {
         // bytes.
         let written = unsafe {
             libc::proc_pidinfo(
-                libc::getpid(),
+                own_pid(),
                 libc::PROC_PIDLISTFDS,
                 0,
                 self.entries.as_mut_ptr().cast(),
@@ -61,7 +61,7 @@ impl DescriptorList {
         if written == size {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
-        let count = usize::try_from(written).unwrap_or(0) / size_of::<libc::proc_fdinfo>();
+        let count = usize::try_from(written).unwrap_or(0) / ENTRY_BYTES;
         for entry in self.entries.iter().take(count) {
             if entry.proc_fd > libc::STDERR_FILENO {
                 mark_close_on_exec(entry.proc_fd)?;
@@ -69,6 +69,12 @@ impl DescriptorList {
         }
         Ok(())
     }
+}
+
+/// `std::process::id` as the type that `libproc` takes.
+fn own_pid() -> libc::pid_t {
+    // SAFETY: `getpid` takes no arguments and accesses no caller memory.
+    unsafe { libc::getpid() }
 }
 
 fn mark_close_on_exec(descriptor: libc::c_int) -> io::Result<()> {

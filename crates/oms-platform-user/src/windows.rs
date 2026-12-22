@@ -85,9 +85,10 @@ impl Sid {
     /// The user that this process runs as, also while a thread impersonates another one.
     pub fn current_user() -> io::Result<Self> {
         let mut token = ptr::null_mut();
-        // SAFETY: the pseudo handle of the current process is always valid, and `token` is
-        // writable.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
+        // SAFETY: the function takes no arguments and returns a pseudo handle that is always valid.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `process` is valid, and `token` is writable.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: OpenProcessToken succeeded, so `token` is an open handle that nothing else owns.
@@ -114,8 +115,9 @@ impl Sid {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: GetTokenInformation succeeded and wrote a TOKEN_USER to the start of the buffer.
-        // Its SID lies in the same buffer, which is still alive.
-        unsafe { Self::copy_from((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+        let user = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User };
+        // SAFETY: the SID lies in the same buffer, which is still alive.
+        unsafe { Self::copy_from(user.Sid) }
     }
 
     /// # Safety
@@ -306,9 +308,11 @@ impl ObjectSecurity {
             let rule = rule.cast::<ACCESS_ALLOWED_ACE>();
             // SAFETY: both kinds start with the layout of ACCESS_ALLOWED_ACE.
             let rights = unsafe { (*rule).Mask };
-            // SAFETY: the SID of the entry starts at `SidStart`. The address is taken without a
-            // reference, because the SID is longer than the field.
-            let account = unsafe { Sid::copy_from((&raw mut (*rule).SidStart).cast()) }?;
+            // SAFETY: as above. This takes only an address and makes no reference, because the SID
+            // is longer than the field.
+            let sid = unsafe { &raw mut (*rule).SidStart };
+            // SAFETY: the SID of the entry starts at `SidStart`.
+            let account = unsafe { Sid::copy_from(sid.cast()) }?;
             accounts.push((account, rights));
         }
         Ok(accounts)

@@ -188,13 +188,10 @@ pub(super) fn launch(
     let result = check_status(status);
     drop(inheritable);
     result.map_err(|source| ConfinementError::SpawnFailed { source })?;
-    // SAFETY: CreateProcessW succeeded, so both are open handles that nothing else owns.
-    let (process, thread) = unsafe {
-        (
-            OwnedHandle::from_raw_handle(created.hProcess),
-            OwnedHandle::from_raw_handle(created.hThread),
-        )
-    };
+    // SAFETY: CreateProcessW succeeded, so this is an open handle that nothing else owns.
+    let process = unsafe { OwnedHandle::from_raw_handle(created.hProcess) };
+    // SAFETY: as above.
+    let thread = unsafe { OwnedHandle::from_raw_handle(created.hThread) };
     Ok(LaunchedProgram {
         process,
         thread,

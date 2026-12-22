@@ -507,84 +507,29 @@ fn add_path_rule(
         return Ok(());
     }
 
-    let attr = LandlockPathBeneathAttr {
-        allowed_access,
-        parent_fd: path_fd.as_raw_fd(),
-    };
-    // SAFETY: `attr` is a live struct with the packed layout the kernel expects for
-    // LANDLOCK_RULE_PATH_BENEATH, and `path_fd` keeps its `parent_fd` open during the call.
-    let ret = unsafe {
-        libc::syscall(
-            SYS_LANDLOCK_ADD_RULE,
-            ruleset_fd,
-            LANDLOCK_RULE_PATH_BENEATH,
-            &raw const attr,
-            0u32,
-        )
-    };
-    if ret != 0 {
-        return Err(ConfinementError::LandlockSetupFailed {
+    add_rule(ruleset_fd, &path_fd, allowed_access).map_err(|source| {
+        ConfinementError::LandlockSetupFailed {
             context: "landlock_add_rule",
             path: Some(path.to_path_buf()),
-            source: io::Error::last_os_error(),
-        });
-    }
-
-    Ok(())
+            source,
+        }
+    })
 }
 
-/// Enforce the prepared Landlock ruleset inside the child's `pre_exec` hook.
+/// Enforce the prepared ruleset on the calling process, and close `ruleset_fd`.
+///
+/// Only system calls and no allocation, so this can run between `fork` and `exec`. Fails unless
+/// `PR_SET_NO_NEW_PRIVS` is set.
 ///
 /// # Safety
-/// - Async-signal-safe: performs zero heap allocations and only invokes raw Linux syscalls.
-/// - Caller MUST have already set `PR_SET_NO_NEW_PRIVS = 1`.
-/// - Closes `ruleset_fd` inside the child after enforcing `landlock_restrict_self`.
-pub(crate) unsafe fn enforce_in_pre_exec(
+///
+/// `ruleset_fd` must be open, and nothing in the calling process may use it afterwards.
+pub(super) unsafe fn enforce_in_child(
     ruleset_fd: RawFd,
     allow_proc_self_status: bool,
-) -> Result<(), io::Error> {
+) -> io::Result<()> {
     if allow_proc_self_status {
-        // SAFETY: the path is a static NUL-terminated string, and no mode argument is needed
-        // because O_CREAT is not set.
-        let status_fd = unsafe {
-            libc::open(
-                c"/proc/self/status".as_ptr(),
-                libc::O_PATH | libc::O_CLOEXEC,
-            )
-        };
-        if status_fd >= 0 {
-            let attr = LandlockPathBeneathAttr {
-                allowed_access: LANDLOCK_ACCESS_FS_READ_FILE,
-                parent_fd: status_fd,
-            };
-            // SAFETY: `attr` is a live struct with the packed layout the kernel expects for
-            // LANDLOCK_RULE_PATH_BENEATH, and its `parent_fd` stays open until after the call.
-            let add_ret = unsafe {
-                libc::syscall(
-                    SYS_LANDLOCK_ADD_RULE,
-                    ruleset_fd,
-                    LANDLOCK_RULE_PATH_BENEATH,
-                    &raw const attr,
-                    0u32,
-                )
-            };
-            let add_err = if add_ret != 0 {
-                Some(io::Error::last_os_error())
-            } else {
-                None
-            };
-            // SAFETY: `status_fd` was opened above, is owned by this function and is not used
-            // again.
-            let _ = unsafe { libc::close(status_fd) };
-            if let Some(err) = add_err {
-                return Err(err);
-            }
-        } else {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ENOENT) {
-                return Err(err);
-            }
-        }
+        allow_own_status(ruleset_fd)?;
     }
 
     // SAFETY: landlock_restrict_self takes only integer arguments and accesses no user memory.
@@ -600,10 +545,53 @@ pub(crate) unsafe fn enforce_in_pre_exec(
     // use again. The parent's `OwnedFd` keeps its own copy.
     let _ = unsafe { libc::close(ruleset_fd) };
 
-    if let Some(err) = restrict_err {
-        return Err(err);
-    }
+    restrict_err.map_or(Ok(()), Err)
+}
 
+/// Let the calling process read its own `/proc/self/status`, if there is a `/proc`. The rule names
+/// the file of this process, so it has to be added after the fork.
+fn allow_own_status(ruleset_fd: RawFd) -> io::Result<()> {
+    // SAFETY: the path is a static NUL-terminated string, and no mode argument is needed because
+    // O_CREAT is not set.
+    let raw_fd = unsafe {
+        libc::open(
+            c"/proc/self/status".as_ptr(),
+            libc::O_PATH | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: `raw_fd` is non-negative, was just returned by open and has no other owner.
+    let status_file = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    add_rule(ruleset_fd, &status_file, LANDLOCK_ACCESS_FS_READ_FILE)
+}
+
+/// Allow `access` to the open file or directory `path_fd` and everything below it.
+fn add_rule(ruleset_fd: RawFd, path_fd: &OwnedFd, access: u64) -> io::Result<()> {
+    let attr = LandlockPathBeneathAttr {
+        allowed_access: access,
+        parent_fd: path_fd.as_raw_fd(),
+    };
+    // SAFETY: `attr` is a live struct with the packed layout the kernel expects for
+    // LANDLOCK_RULE_PATH_BENEATH, and `path_fd` keeps its `parent_fd` open during the call.
+    let ret = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &raw const attr,
+            0u32,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 

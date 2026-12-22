@@ -217,10 +217,12 @@ fn client_process_id(pipe: &NamedPipeServer) -> Option<u32> {
 fn client_user(pipe: &NamedPipeServer) -> io::Result<Sid> {
     let impersonation = Impersonation::of_client(pipe.as_handle())?;
     let mut token = ptr::null_mut();
-    // SAFETY: the pseudo handle of the current thread is always valid, and `token` is writable.
+    // SAFETY: the function takes no arguments and returns a pseudo handle that is always valid.
+    let thread = unsafe { GetCurrentThread() };
     // The token is opened with the rights of this process, because the client allows no more than
     // to be identified.
-    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut token) } == 0 {
+    // SAFETY: `thread` is valid, and `token` is writable.
+    if unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &raw mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: OpenThreadToken succeeded, so `token` is an open handle that nothing else owns.

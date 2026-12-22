@@ -24,11 +24,8 @@ pub(super) fn prepare_start(command: &mut Command, limits: Option<PreparedRlimit
         }
         descriptors.close_on_exec()?;
         if let Some(limits) = &limits {
-            // SAFETY: this runs in the forked child, and both calls only use `setrlimit`.
-            unsafe {
-                limits.apply_pre_in_pre_exec()?;
-                limits.apply_nofile_in_pre_exec()?;
-            }
+            limits.apply_all_but_open_files()?;
+            limits.apply_open_files()?;
         }
         Ok(())
     };
