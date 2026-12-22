@@ -226,8 +226,9 @@ impl RunMarker {
     ///
     /// # Errors
     ///
-    /// Every process is tried. Returns the first error, or a timeout if there are still processes
-    /// after some seconds.
+    /// Returns why a process could not be killed, or a timeout, if there are still processes after
+    /// some seconds. The kernel can also refuse a signal because the process is just ending or
+    /// replacing its program, so a refusal alone is no error.
     pub(super) fn kill_members(&self, earlier: u32) -> io::Result<()> {
         let earlier = libc::pid_t::try_from(earlier)
             .ok()
@@ -235,7 +236,7 @@ impl RunMarker {
             .map_or(0, |process| process.unique_id);
         let started = Instant::now();
         let mut unclear = HashSet::new();
-        let mut first_error = None;
+        let mut refused = HashSet::new();
         let mut quiet_passes = 0_usize;
         while quiet_passes < QUIET_PASSES {
             let mut members = Vec::new();
@@ -245,6 +246,8 @@ impl RunMarker {
                 match self.membership(process) {
                     Some(true) => members.push(process),
                     Some(false) => {}
+                    // It was a member before, and has to be gone before the search ends.
+                    None if refused.contains(&process.unique_id) => members.push(process),
                     // Asked once more in the next pass.
                     None => is_quiet &= !unclear.insert(process.unique_id),
                 }
@@ -256,10 +259,12 @@ impl RunMarker {
                 continue;
             }
             quiet_passes = 0;
+            let mut first_error = None;
             // All are stopped first, so that none can replace another that was killed.
             for signal in [libc::SIGSTOP, libc::SIGKILL] {
                 for process in &members {
                     if let Err(error) = self.signal(*process, signal) {
+                        refused.insert(process.unique_id);
                         first_error.get_or_insert(error);
                     }
                 }
@@ -274,7 +279,7 @@ impl RunMarker {
             }
             thread::yield_now();
         }
-        first_error.map_or(Ok(()), Err)
+        Ok(())
     }
 
     /// Whether the process belongs to this sandbox. Returns `None` if that cannot be told, for
@@ -364,5 +369,70 @@ fn list_processes() -> io::Result<Vec<libc::pid_t>> {
             return Ok(pids);
         }
         capacity = capacity.saturating_mul(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        process::{self, Child, Command},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    /// Refuses a signal like the kernel does when the process replaces its program between two
+    /// steps of the call.
+    extern "C" fn refuse(_token: *mut AuditToken, _signal: c_int) -> c_int {
+        libc::EPERM
+    }
+
+    extern "C" fn refuse_at_first(token: *mut AuditToken, signal: c_int) -> c_int {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        if CALLS.fetch_add(1, Ordering::Relaxed) < 4 {
+            return refuse(token, signal);
+        }
+        let calls = SystemCalls::find().expect("system functions");
+        // SAFETY: the caller passes a token that is live and writable for the whole call.
+        unsafe { (calls.signal)(token, signal) }
+    }
+
+    /// A program in a sandbox with a marker, whose signals go through `signal`.
+    fn start(signal: SignalWithToken) -> (RunMarker, Child) {
+        let mut marker = RunMarker::new().expect("marker");
+        marker.calls.signal = signal;
+        let profile = format!("(version 1)\n(allow default)\n{}", marker.rule());
+        let child = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sleep", "300"])
+            .spawn()
+            .expect("start");
+        let pid = libc::pid_t::try_from(child.id()).expect("process ID");
+        let started = Instant::now();
+        while Process::find(pid).and_then(|process| marker.membership(process)) != Some(true) {
+            assert!(started.elapsed() < Duration::from_secs(30), "no sandbox");
+            thread::sleep(Duration::from_millis(5));
+        }
+        (marker, child)
+    }
+
+    #[test]
+    fn a_refused_signal_is_no_error_once_the_process_is_gone() {
+        let (marker, mut child) = start(refuse_at_first);
+        marker.kill_members(process::id()).expect("killed");
+        assert!(!child.wait().expect("wait").success());
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_killed_is_an_error() {
+        let (marker, mut child) = start(refuse);
+        let result = marker.kill_members(process::id());
+        let still_running = child.try_wait().expect("wait").is_none();
+        child.kill().expect("clean up");
+        child.wait().expect("clean up");
+        assert!(still_running);
+        assert_eq!(
+            result.expect_err("it survived").raw_os_error(),
+            Some(libc::EPERM)
+        );
     }
 }

@@ -110,7 +110,7 @@ pub(super) fn spawn_tree(command: &mut Command) -> io::Result<(Leader, Tree)> {
 /// value of `Child::id()` at the time of the call, because it is `None` once the child was reaped.
 ///
 /// A descendant that moved to another group or session is not killed. It is not an error if the
-/// group does not exist or, on macOS, if it only has processes that already ended.
+/// group does not exist or, on macOS, if it only has processes that ended or are ending.
 ///
 /// # Errors
 ///
