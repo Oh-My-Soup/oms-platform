@@ -138,8 +138,10 @@ impl TarGzBuilder {
     }
 
     fn finish_gz_with_extra_zero_blocks(mut self, extra_blocks: usize) -> Vec<u8> {
-        self.tar_bytes
-            .resize(self.tar_bytes.len() + TAR_BLOCK_SIZE * (2 + extra_blocks), 0);
+        self.tar_bytes.resize(
+            self.tar_bytes.len() + TAR_BLOCK_SIZE * (2 + extra_blocks),
+            0,
+        );
         let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
         encoder.write_all(&self.tar_bytes).expect("gzip write");
         encoder.finish().expect("gzip finish")
@@ -179,7 +181,10 @@ fn assert_dir_is_empty(dir: &Path) {
 
 #[test]
 fn validate_relative_path_accepts_clean_paths() {
-    assert_eq!(validate_relative_path("README.md").unwrap(), vec!["README.md"]);
+    assert_eq!(
+        validate_relative_path("README.md").unwrap(),
+        vec!["README.md"]
+    );
     assert_eq!(
         validate_relative_path("src/bin/oms-tool-files").unwrap(),
         vec!["src", "bin", "oms-tool-files"]
@@ -344,7 +349,10 @@ fn run_confined_root_security_suite(use_fallback: bool) {
     // 1. Symlink inside root pointing to /etc/hostname -> REJECTED!
     let err = root.read_file_bounded("hostname_link", 4096).unwrap_err();
     assert!(
-        matches!(err, FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }),
+        matches!(
+            err,
+            FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }
+        ),
         "expected SymlinkBlocked/PathEscape for /etc/hostname symlink, got: {err:?}"
     );
 
@@ -353,16 +361,20 @@ fn run_confined_root_security_suite(use_fallback: bool) {
         .read_file_bounded("etc_dir_link/hostname", 4096)
         .unwrap_err();
     assert!(
-        matches!(err, FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }),
+        matches!(
+            err,
+            FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }
+        ),
         "expected SymlinkBlocked/PathEscape for intermediate dir symlink, got: {err:?}"
     );
 
     // 3. Nested symlink pointing to sibling file outside root -> REJECTED!
-    let err = root
-        .read_file_bounded("sub/escape_link", 4096)
-        .unwrap_err();
+    let err = root.read_file_bounded("sub/escape_link", 4096).unwrap_err();
     assert!(
-        matches!(err, FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }),
+        matches!(
+            err,
+            FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }
+        ),
         "expected SymlinkBlocked/PathEscape for nested symlink, got: {err:?}"
     );
 
@@ -610,7 +622,13 @@ fn extract_rejects_decompression_bomb_and_trailing_zero_bomb_before_leaving_arti
     };
     let err = extract_tar_gz_confined(&bomb_gz, &dest, tight_limits.clone()).unwrap_err();
     assert!(
-        matches!(err, FsSafeError::ArchiveLimitExceeded { limit: "max_total_bytes", .. }),
+        matches!(
+            err,
+            FsSafeError::ArchiveLimitExceeded {
+                limit: "max_total_bytes",
+                ..
+            }
+        ),
         "expected max_total_bytes exceeded, got: {err:?}"
     );
     assert_dir_is_empty(&dest);
@@ -661,11 +679,20 @@ fn extract_rejects_pax_linkpath_smuggling_and_rolls_back_on_preexisting_symlink(
 
     let err2 = extract_tar_gz_confined(&archive2, &dest, ExtractLimits::default()).unwrap_err();
     assert!(
-        matches!(err2, FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }),
+        matches!(
+            err2,
+            FsSafeError::SymlinkBlocked { .. } | FsSafeError::PathEscape { .. }
+        ),
         "expected SymlinkBlocked/PathEscape on planted symlink dir, got: {err2:?}"
     );
-    assert!(!dest.join("a_first.txt").exists(), "a_first.txt must be rolled back");
-    assert!(!outside_dir.join("escape.txt").exists(), "must never write outside root");
+    assert!(
+        !dest.join("a_first.txt").exists(),
+        "a_first.txt must be rolled back"
+    );
+    assert!(
+        !outside_dir.join("escape.txt").exists(),
+        "must never write outside root"
+    );
 }
 
 #[test]
@@ -741,10 +768,7 @@ fn extract_clamps_executables_to_0600_when_executables_disallowed() {
     let report = extract_tar_gz_confined(&archive, &dest, limits).unwrap();
     assert_eq!(report.files_extracted, 1);
 
-    let mode = fs::symlink_metadata(dest.join("script.sh"))
-        .unwrap()
-        .mode()
-        & 0o777;
+    let mode = fs::symlink_metadata(dest.join("script.sh")).unwrap().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
 
@@ -839,8 +863,7 @@ fn linux_kernel_openat2_is_active_and_enforces_exdev_and_eloop() {
 
 #[test]
 fn extract_real_gnu_tar_posix_and_gnu_longname_archives() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
+    use std::{os::unix::fs::PermissionsExt, process::Command};
 
     if Command::new("tar").arg("--version").output().is_err() {
         return;
@@ -881,10 +904,7 @@ fn extract_real_gnu_tar_posix_and_gnu_longname_archives() {
             .unwrap();
         assert_eq!(read.bytes, b"gnu-tar-interop");
 
-        let tool_mode = fs::symlink_metadata(dest.join("bin/tool"))
-            .unwrap()
-            .mode()
-            & 0o777;
+        let tool_mode = fs::symlink_metadata(dest.join("bin/tool")).unwrap().mode() & 0o777;
         assert_eq!(tool_mode, 0o700);
         let payload_mode = fs::symlink_metadata(dest.join(&long_sub).join("payload.txt"))
             .unwrap()
@@ -955,8 +975,8 @@ fn parse_tar_number_rejects_12_byte_base256_overflow_fail_closed() {
     encoder.write_all(&raw_tar).unwrap();
     let gz = encoder.finish().unwrap();
 
-    let inspect_err = inspect_tar_gz_entries_bounded(gz.as_slice(), &ArchiveLimits::default())
-        .unwrap_err();
+    let inspect_err =
+        inspect_tar_gz_entries_bounded(gz.as_slice(), &ArchiveLimits::default()).unwrap_err();
     assert!(
         matches!(inspect_err, FsSafeError::InvalidArchive { ref reason } if reason.contains("overflow")),
         "expected inspect_tar_gz_entries_bounded overflow error, got: {inspect_err:?}"
@@ -965,8 +985,7 @@ fn parse_tar_number_rejects_12_byte_base256_overflow_fail_closed() {
     let tmp = TempTestDir::new("tar-base256-overflow");
     let dest = tmp.path().join("dest");
     fs::create_dir(&dest).unwrap();
-    let extract_err =
-        extract_tar_gz_confined(&gz, &dest, ExtractLimits::default()).unwrap_err();
+    let extract_err = extract_tar_gz_confined(&gz, &dest, ExtractLimits::default()).unwrap_err();
     assert!(
         matches!(extract_err, FsSafeError::InvalidArchive { ref reason } if reason.contains("overflow")),
         "expected extract_tar_gz_confined overflow error, got: {extract_err:?}"
@@ -1035,7 +1054,13 @@ fn inspect_tar_gz_entries_bounded_rejects_bombs_and_huge_pax_headers_before_oom(
     let bomb_gz = bomb_builder.finish_gz();
     let bomb_err = inspect_tar_gz_entries_bounded(bomb_gz.as_slice(), &tight_limits).unwrap_err();
     assert!(
-        matches!(bomb_err, FsSafeError::ArchiveLimitExceeded { limit: "max_total_bytes", .. }),
+        matches!(
+            bomb_err,
+            FsSafeError::ArchiveLimitExceeded {
+                limit: "max_total_bytes",
+                ..
+            }
+        ),
         "expected max_total_bytes exceeded, got: {bomb_err:?}"
     );
 
@@ -1056,8 +1081,10 @@ fn inspect_tar_gz_entries_bounded_rejects_bombs_and_huge_pax_headers_before_oom(
     );
 
     // 3. Huge PAX 'x' header declaring 100 MiB (rejected before any heap allocation / OOM!)
-    for (typeflag, expected_limit) in [(b'x', "pax_header_bytes"), (b'g', "pax_global_header_bytes")]
-    {
+    for (typeflag, expected_limit) in [
+        (b'x', "pax_header_bytes"),
+        (b'g', "pax_global_header_bytes"),
+    ] {
         let mut header = [0u8; TAR_BLOCK_SIZE];
         header[..10].copy_from_slice(b"PaxHeader0");
         write_octal(&mut header[100..108], 0o644);

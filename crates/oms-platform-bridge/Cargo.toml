@@ -7,9 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
-[lints]
-workspace = true
-
 [features]
 default = []
 # Phase 2 wiring hooks (activated once the 6 pure vendor patches from
@@ -23,3 +20,6 @@ default = []
 
 [dependencies]
 oms-platform-fs-safe.workspace = true
+
+[lints]
+workspace = true

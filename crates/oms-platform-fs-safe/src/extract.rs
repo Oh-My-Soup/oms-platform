@@ -323,13 +323,13 @@ fn validate_archive_pass<R: Read>(
                     observed: validated.size,
                 });
             }
-            let next_total = total_payload_bytes
-                .checked_add(validated.size)
-                .ok_or(FsSafeError::ArchiveLimitExceeded {
+            let next_total = total_payload_bytes.checked_add(validated.size).ok_or(
+                FsSafeError::ArchiveLimitExceeded {
                     limit: "max_total_bytes",
                     max: limits.max_total_bytes,
                     observed: u64::MAX,
-                })?;
+                },
+            )?;
             if next_total > limits.max_total_bytes {
                 return Err(FsSafeError::ArchiveLimitExceeded {
                     limit: "max_total_bytes",
@@ -403,8 +403,7 @@ fn validate_entry_header(
 
     for comp in &components {
         let lower = comp.to_ascii_lowercase();
-        if is_reserved_metadata_component(comp)
-            || extra_reserved_lower.iter().any(|r| r == &lower)
+        if is_reserved_metadata_component(comp) || extra_reserved_lower.iter().any(|r| r == &lower)
         {
             return Err(FsSafeError::ReservedMetadataPath {
                 path: components.join("/"),
@@ -460,11 +459,7 @@ fn extract_pass(
 
         match expected.kind {
             TarEntryKind::Directory => {
-                let _dir_fd = ensure_dir_chain_confined(
-                    root,
-                    &expected.components,
-                    rollback,
-                )?;
+                let _dir_fd = ensure_dir_chain_confined(root, &expected.components, rollback)?;
                 dirs_extracted += 1;
             }
             TarEntryKind::File => {
@@ -550,9 +545,7 @@ fn ensure_dir_chain_confined(
     for comp in components {
         prefix.push(comp.clone());
         let label = prefix.join("/");
-        let parent_ref = current
-            .as_ref()
-            .map_or_else(|| root.root_fd(), AsFd::as_fd);
+        let parent_ref = current.as_ref().map_or_else(|| root.root_fd(), AsFd::as_fd);
 
         let opened = match open_component_confined(
             parent_ref,
@@ -628,9 +621,7 @@ impl RollbackLog {
             let mut current: Option<OwnedFd> = None;
             let mut ok = true;
             for comp in parents {
-                let parent_ref = current
-                    .as_ref()
-                    .map_or_else(|| root.root_fd(), AsFd::as_fd);
+                let parent_ref = current.as_ref().map_or_else(|| root.root_fd(), AsFd::as_fd);
                 match open_component_confined(
                     parent_ref,
                     comp,
@@ -647,9 +638,7 @@ impl RollbackLog {
                 }
             }
             if ok {
-                let parent_ref = current
-                    .as_ref()
-                    .map_or_else(|| root.root_fd(), AsFd::as_fd);
+                let parent_ref = current.as_ref().map_or_else(|| root.root_fd(), AsFd::as_fd);
                 let _ = unlink_component_confined(parent_ref, leaf, *is_dir);
             }
         }

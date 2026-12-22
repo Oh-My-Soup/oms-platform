@@ -61,11 +61,7 @@ pub fn validate_relative_path(rel: &str) -> Result<Vec<String>, FsSafeError> {
             reason: "path must not contain NUL bytes".to_owned(),
         });
     }
-    if rel
-        .as_bytes()
-        .iter()
-        .any(|&b| b < 0x20 || b == 0x7f)
-    {
+    if rel.as_bytes().iter().any(|&b| b < 0x20 || b == 0x7f) {
         return Err(FsSafeError::InvalidPath {
             path: rel.to_owned(),
             reason: "path must not contain ASCII control characters".to_owned(),
@@ -124,9 +120,7 @@ pub fn validate_relative_path(rel: &str) -> Result<Vec<String>, FsSafeError> {
         if segment.ends_with(' ') || segment.ends_with('.') {
             return Err(FsSafeError::InvalidPath {
                 path: rel.to_owned(),
-                reason: format!(
-                    "component '{segment}' must not end with a trailing space or dot"
-                ),
+                reason: format!("component '{segment}' must not end with a trailing space or dot"),
             });
         }
         if is_windows_reserved_device_name(segment) {

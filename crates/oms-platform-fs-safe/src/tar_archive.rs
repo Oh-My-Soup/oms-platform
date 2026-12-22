@@ -155,11 +155,10 @@ impl<R: Read> StrictTarReader<R> {
                     if data.last() == Some(&0) {
                         data.pop();
                     }
-                    let long_name = String::from_utf8(data).map_err(|_| {
-                        FsSafeError::InvalidArchive {
+                    let long_name =
+                        String::from_utf8(data).map_err(|_| FsSafeError::InvalidArchive {
                             reason: "GNU LongName path is not valid UTF-8".to_owned(),
-                        }
-                    })?;
+                        })?;
                     pending_gnu_name = Some(long_name);
                 }
                 b'K' => {
@@ -289,11 +288,7 @@ impl<R: Read> StrictTarReader<R> {
     }
 }
 
-fn resolve_entry_path(
-    pax: Option<PaxOverrides>,
-    gnu: Option<String>,
-    ustar: String,
-) -> String {
+fn resolve_entry_path(pax: Option<PaxOverrides>, gnu: Option<String>, ustar: String) -> String {
     if let Some(p) = pax.and_then(|p| p.path) {
         return p;
     }
@@ -309,7 +304,10 @@ enum BlockRead {
     Data,
 }
 
-fn read_block(reader: &mut impl Read, buf: &mut [u8; TAR_BLOCK_SIZE]) -> Result<BlockRead, FsSafeError> {
+fn read_block(
+    reader: &mut impl Read,
+    buf: &mut [u8; TAR_BLOCK_SIZE],
+) -> Result<BlockRead, FsSafeError> {
     let mut offset = 0;
     while offset < TAR_BLOCK_SIZE {
         let n = read_some(reader, &mut buf[offset..])?;
@@ -335,7 +333,11 @@ fn verify_checksum(block: &[u8; TAR_BLOCK_SIZE]) -> Result<(), FsSafeError> {
     let mut unsigned_sum: u64 = 0;
     let mut signed_sum: i64 = 0;
     for (idx, &byte) in block.iter().enumerate() {
-        let b = if (148..156).contains(&idx) { b' ' } else { byte };
+        let b = if (148..156).contains(&idx) {
+            b' '
+        } else {
+            byte
+        };
         unsigned_sum += u64::from(b);
         signed_sum += i64::from(b as i8);
     }
@@ -418,12 +420,12 @@ fn parse_pax_records(data: &[u8], is_global: bool) -> Result<PaxOverrides, FsSaf
     let mut pos = 0;
     while pos < data.len() {
         let rest = &data[pos..];
-        let space = rest
-            .iter()
-            .position(|&b| b == b' ')
-            .ok_or_else(|| FsSafeError::InvalidArchive {
-                reason: "malformed PAX record (missing length delimiter)".to_owned(),
-            })?;
+        let space =
+            rest.iter()
+                .position(|&b| b == b' ')
+                .ok_or_else(|| FsSafeError::InvalidArchive {
+                    reason: "malformed PAX record (missing length delimiter)".to_owned(),
+                })?;
         let len_str =
             std::str::from_utf8(&rest[..space]).map_err(|_| FsSafeError::InvalidArchive {
                 reason: "non-UTF-8 PAX record length".to_owned(),
@@ -431,7 +433,10 @@ fn parse_pax_records(data: &[u8], is_global: bool) -> Result<PaxOverrides, FsSaf
         let record_len: usize = len_str.parse().map_err(|_| FsSafeError::InvalidArchive {
             reason: format!("invalid PAX record length '{len_str}'"),
         })?;
-        if record_len <= space + 2 || pos.checked_add(record_len).is_none_or(|end| end > data.len())
+        if record_len <= space + 2
+            || pos
+                .checked_add(record_len)
+                .is_none_or(|end| end > data.len())
         {
             return Err(FsSafeError::InvalidArchive {
                 reason: "PAX record length out of bounds".to_owned(),
@@ -467,11 +472,10 @@ fn parse_pax_records(data: &[u8], is_global: bool) -> Result<PaxOverrides, FsSaf
                         reason: "duplicate 'path' record in PAX extended header".to_owned(),
                     });
                 }
-                let val = std::str::from_utf8(value_bytes).map_err(|_| {
-                    FsSafeError::InvalidArchive {
+                let val =
+                    std::str::from_utf8(value_bytes).map_err(|_| FsSafeError::InvalidArchive {
                         reason: "PAX 'path' value is not valid UTF-8".to_owned(),
-                    }
-                })?;
+                    })?;
                 overrides.path = Some(val.to_owned());
             }
             "linkpath" => {
@@ -488,11 +492,10 @@ fn parse_pax_records(data: &[u8], is_global: bool) -> Result<PaxOverrides, FsSaf
                         reason: "PAX global header must not override 'size'".to_owned(),
                     });
                 }
-                let val = std::str::from_utf8(value_bytes).map_err(|_| {
-                    FsSafeError::InvalidArchive {
+                let val =
+                    std::str::from_utf8(value_bytes).map_err(|_| FsSafeError::InvalidArchive {
                         reason: "PAX 'size' value is not valid UTF-8".to_owned(),
-                    }
-                })?;
+                    })?;
                 let parsed: u64 = val.parse().map_err(|_| FsSafeError::InvalidArchive {
                     reason: format!("invalid PAX 'size' value '{val}'"),
                 })?;

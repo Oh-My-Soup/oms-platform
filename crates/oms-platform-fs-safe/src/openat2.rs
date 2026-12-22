@@ -31,8 +31,7 @@ const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 #[cfg(target_os = "linux")]
 const RESOLVE_BENEATH: u64 = 0x08;
 #[cfg(target_os = "linux")]
-const CONFINED_RESOLVE_FLAGS: u64 =
-    RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+const CONFINED_RESOLVE_FLAGS: u64 = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
 
 /// Kernel ABI structure for `openat2(2)` (`struct open_how`, 24 bytes).
 #[cfg(target_os = "linux")]
@@ -95,7 +94,10 @@ pub(crate) fn open_root_dir(root_dir: &Path) -> Result<OwnedFd, FsSafeError> {
 /// Creates a single leaf directory at `dir_path` with restricted mode `mode`
 /// (non-recursive; fails with `AlreadyExists` if a directory or symlink already
 /// exists at `dir_path`).
-pub(crate) fn create_root_dir_strict(dir_path: &Path, mode: libc::mode_t) -> Result<(), FsSafeError> {
+pub(crate) fn create_root_dir_strict(
+    dir_path: &Path,
+    mode: libc::mode_t,
+) -> Result<(), FsSafeError> {
     let display = dir_path.display().to_string();
     let c_path = path_to_cstring(dir_path, &display)?;
     let rc = retry_eintr(|| {

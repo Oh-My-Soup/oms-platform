@@ -341,7 +341,10 @@ mod tests {
         assert!(diff.internal_deps.contains(&"oms-vulkan"));
 
         let shell = find_audited_crate("oms-shell").expect("oms-shell audited");
-        assert_eq!(shell.remediation, RemediationStrategy::ConfinedRpcSubprocess);
+        assert_eq!(
+            shell.remediation,
+            RemediationStrategy::ConfinedRpcSubprocess
+        );
     }
 
     #[test]

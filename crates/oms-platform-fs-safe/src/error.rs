@@ -36,9 +36,15 @@ pub enum FsSafeError {
     /// Archive declared the same path more than once.
     DuplicateArchivePath { path: String },
     /// Archive declared two paths that collide under Unicode case-folding.
-    CaseCollision { existing: String, conflicting: String },
+    CaseCollision {
+        existing: String,
+        conflicting: String,
+    },
     /// Archive declared conflicting file and directory paths at the same prefix.
-    PathConflict { existing: String, conflicting: String },
+    PathConflict {
+        existing: String,
+        conflicting: String,
+    },
     /// Archive exceeded an entry count, file size, total byte, or stream budget.
     ArchiveLimitExceeded {
         limit: &'static str,
