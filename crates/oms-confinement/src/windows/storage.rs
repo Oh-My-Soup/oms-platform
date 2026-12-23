@@ -7,7 +7,7 @@
 #![expect(unsafe_code, reason = "creates a directory with its own access rules")]
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -46,7 +46,12 @@ const KEEP_UNUSED: Duration = Duration::from_hours(24);
 
 /// How long a start waits for a cleanup of the same sandbox. Removing one takes milliseconds.
 const REMOVAL_TIMEOUT: Duration = Duration::from_secs(5);
-const REMOVAL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How long to wait for a lock that another start or a cleanup holds. Copying a large program to a
+/// slow disk can take many seconds.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The folder of one sandbox, which exists at least as long as this value or its lease.
 pub(super) struct SandboxStorage {
@@ -78,7 +83,7 @@ impl SandboxStorage {
     ) -> Result<PathBuf, ConfinementError> {
         let dir = self.dir.join(PROGRAM_DIR_NAME);
         create_readable_dir(&dir, container)
-            .and_then(|()| copy_once(&self.dir, &dir, program))
+            .and_then(|()| copy_once(&self.dir, &dir, program, LOCK_TIMEOUT))
             .map_err(failed("copy the program into the sandbox", program))
     }
 }
@@ -110,14 +115,38 @@ fn root_dir() -> Result<PathBuf, ConfinementError> {
 /// Keep every other OMS of this user from registering or removing a container until the result is
 /// dropped. Windows does both in several steps, and a second call in between fails, or finds a
 /// container whose folder does not exist yet.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::TimedOut`] if another OMS does not finish in time.
 pub(super) fn lock_registration() -> io::Result<File> {
     let root = oms_platform_user::data_home()
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
         .join(ROOT_NAME);
     private::create_dir_all(&root)?;
     let lock = private::open_or_create_file(&root.join(REGISTRATION_LOCK_NAME))?;
-    lock.lock()?;
+    lock_within(&lock, LOCK_TIMEOUT)?;
     Ok(lock)
+}
+
+/// Lock the file, or fail with [`io::ErrorKind::TimedOut`] if others keep it locked for `timeout`.
+fn lock_within(file: &File, timeout: Duration) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if started.elapsed() < timeout => {
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "another start or cleanup of a sandbox did not finish in time",
+                ));
+            }
+        }
+    }
 }
 
 /// Create the folder and mark it as in use. Others can do the same at the same time. If the folder
@@ -127,7 +156,7 @@ fn open_lease(dir: &Path) -> io::Result<File> {
     loop {
         match try_open_lease(dir) {
             Err(error) if is_removal(&error) && started.elapsed() < REMOVAL_TIMEOUT => {
-                thread::sleep(REMOVAL_POLL_INTERVAL);
+                thread::sleep(POLL_INTERVAL);
             }
             result => return result,
         }
@@ -187,10 +216,10 @@ fn create_readable_dir(dir: &Path, container: &AppContainer) -> io::Result<()> {
 
 /// Copy the program while no other start of the same sandbox does. Windows neither replaces nor
 /// always opens a file that another start is just publishing or running.
-fn copy_once(sandbox: &Path, dir: &Path, program: &Path) -> io::Result<PathBuf> {
+fn copy_once(sandbox: &Path, dir: &Path, program: &Path, timeout: Duration) -> io::Result<PathBuf> {
     // Closing the file ends the lock. The lease has its own handle and is not affected.
     let lock = open_lease(sandbox)?;
-    lock.lock()?;
+    lock_within(&lock, timeout)?;
     copy_into(dir, program)
 }
 
@@ -375,7 +404,7 @@ mod tests {
         fs::create_dir(&copies).expect("create the folder");
         fs::write(&program, vec![7; 1024 * 1024]).expect("write");
         let start = || {
-            let copy = copy_once(&dir.0, &copies, &program).expect("copy");
+            let copy = copy_once(&dir.0, &copies, &program, LOCK_TIMEOUT).expect("copy");
             // Without delete sharing, as for a running program, nobody can replace it.
             OpenOptions::new()
                 .read(true)
@@ -390,6 +419,24 @@ mod tests {
             assert_eq!(running.len(), 8);
         });
         assert_eq!(fs::read_dir(&copies).expect("list").count(), 1);
+    }
+
+    #[test]
+    fn a_start_gives_up_if_another_one_never_finishes() {
+        let dir = TempDir::new("stuck");
+        let program = dir.0.join("module.exe");
+        let copies = dir.0.join("copies");
+        fs::create_dir(&copies).expect("create the folder");
+        fs::write(&program, "first").expect("write");
+        let start = || copy_once(&dir.0, &copies, &program, Duration::ZERO);
+
+        let stuck = open_lease(&dir.0).expect("lease");
+        stuck.lock().expect("lock");
+        let error = start().expect_err("the lock is taken");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+        stuck.unlock().expect("unlock");
+        start().expect("the lock is free");
     }
 
     #[test]

@@ -56,14 +56,35 @@ pub(super) fn rename_noreplace(
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINTR) => {}
-            Some(libc::ENOTSUP | libc::EINVAL) => return Ok(false),
+            Some(code) if is_unsupported(code) => return Ok(false),
             _ => return Err(error),
         }
     }
+}
+
+/// Whether `renameatx_np` failed because the file system does not support `RENAME_EXCL`. macFUSE
+/// reports that as `ENOSYS`.
+fn is_unsupported(code: libc::c_int) -> bool {
+    matches!(code, libc::ENOTSUP | libc::EINVAL | libc::ENOSYS)
 }
 
 /// The calling thread's `errno`.
 pub(super) fn errno_location() -> *mut libc::c_int {
     // SAFETY: `__error()` has no preconditions.
     unsafe { libc::__error() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_system_without_exclusive_rename_leads_to_the_fallback() {
+        for code in [libc::ENOTSUP, libc::EINVAL, libc::ENOSYS] {
+            assert!(is_unsupported(code), "{code}");
+        }
+        for code in [libc::EEXIST, libc::EACCES, libc::ENOENT] {
+            assert!(!is_unsupported(code), "{code}");
+        }
+    }
 }
