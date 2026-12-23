@@ -275,6 +275,17 @@ impl ObjectSecurity {
         }))
     }
 
+    /// Whether an account other than `user`, the owner and the administrative ones may access the
+    /// object at all.
+    pub(crate) fn is_accessible_by_others(&self, user: &Sid) -> io::Result<bool> {
+        Ok(self.allowed_accounts()?.iter().any(|(account, rights)| {
+            *rights != 0
+                && account != user
+                && !is_listed(account, &ADMINISTRATIVE_SIDS)
+                && !is_listed(account, &OWNER_SIDS)
+        }))
+    }
+
     /// The accounts that the rules admit, with their rights. Rules that take rights away are left
     /// out. Fails if the object has no rules, which opens it to everyone, or an unknown kind.
     pub(crate) fn allowed_accounts(&self) -> io::Result<Vec<(Sid, u32)>> {

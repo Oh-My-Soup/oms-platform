@@ -152,10 +152,7 @@ pub(super) fn restrict_existing(path: &Path) -> io::Result<()> {
     let file = open_for_rules(path, WRITE_DAC)?;
     let meta = file.metadata()?;
     if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("`{}` is a symlink", path.display()),
-        ));
+        return Err(symlink_refused(path));
     }
     // Another owner could change the rules back.
     if !ObjectSecurity::of_file(file.as_handle())?.has_trusted_owner(&Sid::current_user()?)? {
@@ -224,6 +221,31 @@ pub(super) fn check_owner_only(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+pub(super) fn check_private(path: &Path) -> io::Result<()> {
+    let file = open_for_rules(path, 0)?;
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(symlink_refused(path));
+    }
+    let user = Sid::current_user()?;
+    let security = ObjectSecurity::of_file(file.as_handle())?;
+    if !security.has_trusted_owner(&user)? {
+        return Err(foreign_owner());
+    }
+    if security.is_accessible_by_others(&user)? {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "other users can access it",
+        ));
+    }
+    Ok(())
+}
+
+fn symlink_refused(path: &Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidInput,
+        format!("`{}` is a symlink", path.display()),
+    )
+}
 
 fn foreign_owner() -> io::Error {
     io::Error::new(ErrorKind::PermissionDenied, "it belongs to another user")
@@ -236,10 +258,12 @@ pub(super) fn is_owned_by_user(path: &Path) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, os::windows::fs::symlink_file, process::Command};
 
     use tempfile::TempDir;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::{
+        Foundation::ERROR_PRIVILEGE_NOT_HELD, Storage::FileSystem::FILE_ALL_ACCESS,
+    };
 
     use super::*;
     use crate::private;
@@ -295,6 +319,7 @@ mod tests {
             }
             private::check_owner_only(path).unwrap();
             assert!(private::is_owned_by_user(path).unwrap());
+            private::check_private(path).unwrap();
         }
     }
 
@@ -321,6 +346,64 @@ mod tests {
         }
         private::create_trusted_dir(&dir).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"content");
+    }
+
+    #[test]
+    fn foreign_rights_to_read_are_refused_for_private_files() {
+        let root = TempDir::new().unwrap();
+        let user = Sid::current_user().unwrap();
+        let path = root.path().join("secret");
+        fs::write(&path, "content").unwrap();
+        give_rules(&path, &format!("O:{user}D:P(A;;FA;;;{user})(A;;FR;;;BU)"));
+
+        private::check_owner_only(&path).unwrap();
+        let error = private::check_private(&path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "other users can access it");
+    }
+
+    /// The links inherit the rules of the private directory, so only their kind gives them away.
+    #[test]
+    fn links_are_not_private() {
+        // Wine has no reparse points.
+        if !has_exact_rules() {
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("private");
+        private::create_dir_all(&dir).unwrap();
+        let open_dir = root.path().join("open");
+        fs::create_dir(&open_dir).unwrap();
+        give_rules(&open_dir, "D:P(A;OICI;FA;;;WD)");
+        let open_file = open_dir.join("file");
+        fs::write(&open_file, "secret").unwrap();
+
+        let assert_refused = |link: &Path| {
+            let error = private::check_private(link).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                format!("`{}` is a symlink", link.display())
+            );
+        };
+
+        // A junction needs no privilege.
+        let junction = dir.join("junction");
+        let made = Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j"])
+            .args([&junction, &open_dir])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_refused(&junction);
+
+        let link = dir.join("link");
+        match symlink_file(&open_file, &link) {
+            Ok(()) => assert_refused(&link),
+            // Only administrators and developer mode may create symlinks.
+            Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD.cast_signed()) => {}
+            Err(error) => panic!("create symlink: {error}"),
+        }
     }
 
     /// A user can open a file below a directory without access to the directory itself. The new
