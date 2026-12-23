@@ -274,6 +274,7 @@ impl ObjectSecurity {
                 && !is_listed(account, &OWNER_SIDS)
         }))
     }
+
     /// Whether an account other than `user`, the owner and the administrative ones may access the
     /// object at all.
     pub(crate) fn is_accessible_by_others(&self, user: &Sid) -> io::Result<bool> {
