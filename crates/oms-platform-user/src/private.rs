@@ -100,6 +100,9 @@ pub fn check_owner_only(path: &Path) -> io::Result<()> {
 }
 /// Checks that a file or directory is private: it has a trusted owner and no other user can read
 /// or change it. Administrative accounts and the system account are trusted on Windows.
+///
+/// Fails if the path is a symlink or, on Windows, a junction, because the target can have other
+/// permissions. On macOS, access control lists are not checked.
 pub fn check_private(path: &Path) -> io::Result<()> {
     system::check_private(path)
 }
