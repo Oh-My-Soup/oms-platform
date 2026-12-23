@@ -70,6 +70,19 @@ pub(super) fn check_owner_only(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     check_owner_and_mode(meta.uid(), effective_user_id(), meta.mode())
 }
+pub(super) fn check_private(path: &Path) -> io::Result<()> {
+    const ACCESSIBLE_BY_OTHERS: u32 = 0o077;
+
+    let meta = fs::symlink_metadata(path)?;
+    check_owner_and_mode(meta.uid(), effective_user_id(), meta.mode())?;
+    if meta.mode() & ACCESSIBLE_BY_OTHERS != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "other users can access it",
+        ));
+    }
+    Ok(())
+}
 
 fn check_owner_and_mode(owner: u32, user: u32, mode: u32) -> io::Result<()> {
     let problem = if owner != user {
@@ -115,6 +128,18 @@ mod tests {
         fs::set_permissions(&open_dir, Permissions::from_mode(0o777)).unwrap();
         let error = private::create_trusted_dir(&open_dir).unwrap_err();
         assert_eq!(error.to_string(), "every user can write to it");
+    }
+    #[test]
+    fn files_readable_by_other_users_are_not_private() {
+        let root = TempDir::new().unwrap();
+        let private_file = root.path().join("private-file");
+        fs::write(&private_file, "secret").unwrap();
+        fs::set_permissions(&private_file, Permissions::from_mode(0o640)).unwrap();
+        let error = private::check_private(&private_file).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "other users can access it");
+        fs::set_permissions(&private_file, Permissions::from_mode(0o600)).unwrap();
+        private::check_private(&private_file).unwrap();
     }
 
     #[test]

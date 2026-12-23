@@ -98,6 +98,11 @@ pub fn restrict_existing(path: &Path) -> io::Result<()> {
 pub fn check_owner_only(path: &Path) -> io::Result<()> {
     system::check_owner_only(path)
 }
+/// Checks that a file or directory is private: it has a trusted owner and no other user can read
+/// or change it. Administrative accounts and the system account are trusted on Windows.
+pub fn check_private(path: &Path) -> io::Result<()> {
+    system::check_private(path)
+}
 
 /// Whether the file or directory belongs to the current user, or on Windows to the administrators
 /// or the system account. A symlink is not followed.

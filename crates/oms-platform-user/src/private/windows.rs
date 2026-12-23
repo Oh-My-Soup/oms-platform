@@ -224,6 +224,20 @@ pub(super) fn check_owner_only(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+pub(super) fn check_private(path: &Path) -> io::Result<()> {
+    let user = Sid::current_user()?;
+    let security = ObjectSecurity::of_file(open_for_rules(path, 0)?.as_handle())?;
+    if !security.has_trusted_owner(&user)? {
+        return Err(foreign_owner());
+    }
+    if security.is_accessible_by_others(&user)? {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "other users can access it",
+        ));
+    }
+    Ok(())
+}
 
 fn foreign_owner() -> io::Error {
     io::Error::new(ErrorKind::PermissionDenied, "it belongs to another user")
@@ -295,6 +309,7 @@ mod tests {
             }
             private::check_owner_only(path).unwrap();
             assert!(private::is_owned_by_user(path).unwrap());
+            private::check_private(path).unwrap();
         }
     }
 
@@ -321,6 +336,20 @@ mod tests {
         }
         private::create_trusted_dir(&dir).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"content");
+    }
+
+    #[test]
+    fn foreign_rights_to_read_are_refused_for_private_files() {
+        let root = TempDir::new().unwrap();
+        let user = Sid::current_user().unwrap();
+        let path = root.path().join("secret");
+        fs::write(&path, "content").unwrap();
+        give_rules(&path, &format!("O:{user}D:P(A;;FA;;;{user})(A;;FR;;;BU)"));
+
+        private::check_owner_only(&path).unwrap();
+        let error = private::check_private(&path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "other users can access it");
     }
 
     /// A user can open a file below a directory without access to the directory itself. The new
