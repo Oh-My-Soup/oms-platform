@@ -147,18 +147,35 @@ impl PreparedSeccomp {
             let read_only = policy.read_write_paths.is_empty();
             let mut builder = BpfBuilder::new();
 
-            // 1. Validate syscall architecture (prevent 32-bit/compat syscall number bypasses).
+            // 1. Validate syscall architecture (prevent 32-bit/compat syscall number bypasses) and
+            //    block x32 ABI syscalls on x86_64. Place `Label::Kill` right here so conditional
+            //    jumps to it never exceed classic BPF's `u8::MAX` offset as the denylist grows.
             builder.ld_abs(OFFSET_ARCH);
-            builder.jeq(
-                arch::EXPECTED_AUDIT_ARCH,
-                JumpTarget::Next,
-                JumpTarget::Label(Label::Kill),
-            );
-
-            // 2. Load syscall number and block x32 ABI syscalls on x86_64.
-            builder.ld_abs(OFFSET_NR);
             if let Some(x32_bit) = arch::X32_SYSCALL_BIT {
-                builder.jge(x32_bit, JumpTarget::Label(Label::Kill), JumpTarget::Next);
+                builder.jeq(
+                    arch::EXPECTED_AUDIT_ARCH,
+                    JumpTarget::Next,
+                    JumpTarget::Label(Label::Kill),
+                );
+                builder.ld_abs(OFFSET_NR);
+                builder.jge(
+                    x32_bit,
+                    JumpTarget::Label(Label::Kill),
+                    JumpTarget::Label(Label::ArchOk),
+                );
+                builder.bind(Label::Kill);
+                builder.ret(SECCOMP_RET_KILL_PROCESS);
+                builder.bind(Label::ArchOk);
+            } else {
+                builder.jeq(
+                    arch::EXPECTED_AUDIT_ARCH,
+                    JumpTarget::Label(Label::ArchOk),
+                    JumpTarget::Label(Label::Kill),
+                );
+                builder.bind(Label::Kill);
+                builder.ret(SECCOMP_RET_KILL_PROCESS);
+                builder.bind(Label::ArchOk);
+                builder.ld_abs(OFFSET_NR);
             }
 
             // 3. Unconditionally blocked dangerous kernel/escape syscalls -> EPERM.
@@ -334,9 +351,6 @@ impl PreparedSeccomp {
 
             builder.bind(Label::Enosys);
             builder.ret(RET_ENOSYS);
-
-            builder.bind(Label::Kill);
-            builder.ret(SECCOMP_RET_KILL_PROCESS);
 
             let program = builder.finish()?;
             Ok(Self {

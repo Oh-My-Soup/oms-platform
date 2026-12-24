@@ -7,6 +7,7 @@ use crate::{errno, format_io_err};
 pub(crate) fn run(name: &str, _args: &[String]) -> bool {
     match name {
         "dangerous-syscalls" => dangerous_syscalls(),
+        "sysv-ipc" => sysv_ipc(),
         _ => return false,
     }
     true
@@ -153,4 +154,31 @@ fn dangerous_syscalls() {
         )
     };
     report("OPEN_BY_HANDLE_AT", by_handle);
+}
+
+/// Try creating System V shared memory, message queues and semaphores, removing any that succeed.
+fn sysv_ipc() {
+    // SAFETY: IPC_PRIVATE creates a fresh private segment and accesses no user memory.
+    let shared_memory = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600) };
+    report("SHMGET", shared_memory.into());
+    if shared_memory >= 0 {
+        // SAFETY: `shared_memory` was just created by this process, and IPC_RMID ignores the buffer.
+        let _ = unsafe { libc::shmctl(shared_memory, libc::IPC_RMID, std::ptr::null_mut()) };
+    }
+
+    // SAFETY: IPC_PRIVATE creates a fresh private queue and accesses no user memory.
+    let message_queue = unsafe { libc::msgget(libc::IPC_PRIVATE, libc::IPC_CREAT | 0o600) };
+    report("MSGGET", message_queue.into());
+    if message_queue >= 0 {
+        // SAFETY: `message_queue` was just created by this process, and IPC_RMID ignores the buffer.
+        let _ = unsafe { libc::msgctl(message_queue, libc::IPC_RMID, std::ptr::null_mut()) };
+    }
+
+    // SAFETY: IPC_PRIVATE creates a fresh private semaphore set and accesses no user memory.
+    let semaphore = unsafe { libc::semget(libc::IPC_PRIVATE, 1, libc::IPC_CREAT | 0o600) };
+    report("SEMGET", semaphore.into());
+    if semaphore >= 0 {
+        // SAFETY: `semaphore` was just created by this process, and IPC_RMID ignores extra arguments.
+        let _ = unsafe { libc::semctl(semaphore, 0, libc::IPC_RMID) };
+    }
 }

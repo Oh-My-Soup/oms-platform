@@ -560,3 +560,63 @@ fn process_groups_are_denied_unless_the_policy_allows_them() {
     let setsid = u32::try_from(libc::SYS_setsid).unwrap();
     assert_eq!(eval_native(&allowed, setsid, [0; 6]), RET_EPERM);
 }
+
+#[test]
+fn sysv_ipc_syscalls_are_denied() {
+    let sysv_ipc = [
+        libc::SYS_shmget,
+        libc::SYS_shmat,
+        libc::SYS_shmctl,
+        libc::SYS_shmdt,
+        libc::SYS_semget,
+        libc::SYS_semop,
+        libc::SYS_semctl,
+        libc::SYS_semtimedop,
+        libc::SYS_msgget,
+        libc::SYS_msgsnd,
+        libc::SYS_msgrcv,
+        libc::SYS_msgctl,
+    ];
+    for (allow_network, allow_subprocess) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let filter = build(allow_network, allow_subprocess);
+        for nr in sysv_ipc {
+            let nr = u32::try_from(nr).unwrap();
+            assert_eq!(
+                eval_native(&filter, nr, [0; 6]),
+                RET_EPERM,
+                "SysV IPC syscall {nr} must be denied (allow_network={allow_network}, allow_subprocess={allow_subprocess})"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_builds_across_all_policy_and_abi_combinations() {
+    for abi in [1, 2, 3, 5, 6] {
+        for allow_network in [false, true] {
+            for allow_subprocess in [false, true] {
+                for allow_process_groups in [false, true] {
+                    for allow_unix_sockets in [false, true] {
+                        for read_only in [false, true] {
+                            let mut policy = ConfinementPolicy::new("/bin/true", "all-combos")
+                                .with_allow_network(allow_network)
+                                .with_allow_subprocess(allow_subprocess)
+                                .with_allow_process_groups(allow_process_groups)
+                                .with_allow_unix_sockets(allow_unix_sockets);
+                            if !read_only {
+                                policy = policy.with_read_write_path("/tmp");
+                            }
+                            let filter = PreparedSeccomp::build(&policy, abi).unwrap();
+                            assert_eq!(
+                                eval_bpf(&filter.insns, 0x4000_0003, 1, [0; 6]),
+                                SECCOMP_RET_KILL_PROCESS
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -22,6 +22,17 @@ pub(super) mod arch {
     pub(in crate::linux::seccomp) const SYS_KILL: u32 = 62;
 
     pub(in crate::linux::seccomp) const ALWAYS_DENIED: &[u32] = &[
+        29,  // shmget
+        30,  // shmat
+        31,  // shmctl
+        64,  // semget
+        65,  // semop
+        66,  // semctl
+        67,  // shmdt
+        68,  // msgget
+        69,  // msgsnd
+        70,  // msgrcv
+        71,  // msgctl
         101, // ptrace
         103, // syslog
         112, // setsid
@@ -43,6 +54,7 @@ pub(super) mod arch {
         179, // quotactl
         180, // nfsservctl
         212, // lookup_dcookie
+        220, // semtimedop
         246, // kexec_load
         248, // add_key
         249, // request_key
@@ -181,6 +193,18 @@ pub(super) mod arch {
         219, // keyctl
         97,  // unshare
         241, // perf_event_open
+        186, // msgget
+        187, // msgctl
+        188, // msgrcv
+        189, // msgsnd
+        190, // semget
+        191, // semctl
+        192, // semtimedop
+        193, // semop
+        194, // shmget
+        195, // shmctl
+        196, // shmat
+        197, // shmdt
         264, // name_to_handle_at
         265, // open_by_handle_at
         268, // setns

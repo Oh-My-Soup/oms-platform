@@ -576,6 +576,20 @@ async fn dangerous_kernel_syscalls_return_eperm_in_live_kernel() {
 }
 
 #[tokio::test]
+async fn sysv_ipc_syscalls_return_eperm_in_live_kernel() {
+    let policy = ConfinementPolicy::new(probe_bin(), "domain-sysv-ipc");
+    let (stdout, _) = run_probe_output(&policy, &["sysv-ipc"]).await;
+    let kv: HashMap<&str, &str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    let eperm = libc::EPERM.to_string();
+    assert_eq!(kv.get("SHMGET").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("MSGGET").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("SEMGET").copied(), Some(eperm.as_str()));
+}
+
+#[tokio::test]
 async fn t1_c3_kill_tree_and_drop_kill_orphaned_grandchild_even_after_leader_wait() {
     let exe = fs::canonicalize(probe_bin()).expect("canonicalize probe_bin");
     let policy =
