@@ -78,18 +78,146 @@ impl CompiledGlob {
     }
 }
 
+/// Precomputed literal path prefix of a negated, non-basename rule used to decide whether an
+/// excluded directory can possibly contain a re-included descendant without descending into
+/// unrelated excluded trees (such as `node_modules/` or `build/`).
+#[derive(Debug, Clone)]
+struct DescendantScope {
+    leading_literals: Vec<String>,
+    total_segments: usize,
+    has_globstar_tail: bool,
+}
+
+impl DescendantScope {
+    fn parse(core_pattern: &str) -> Option<Self> {
+        let mut leading_literals = Vec::new();
+        let mut seen_wildcard = false;
+        let mut has_globstar_tail = false;
+        let mut total_segments: usize = 0;
+
+        let mut chars = core_pattern.chars().peekable();
+        let mut seg_literal = String::new();
+        let mut seg_has_wildcard = false;
+        let mut seg_has_globstar = false;
+
+        let finish_segment = |literal: &mut String,
+                              has_wildcard: &mut bool,
+                              has_globstar: &mut bool,
+                              leading: &mut Vec<String>,
+                              seen_wild: &mut bool,
+                              globstar_tail: &mut bool,
+                              count: &mut usize| {
+            *count = count.saturating_add(1);
+            if *has_wildcard {
+                *seen_wild = true;
+                if *has_globstar {
+                    *globstar_tail = true;
+                }
+            } else if !*seen_wild {
+                leading.push(std::mem::take(literal));
+            }
+            literal.clear();
+            *has_wildcard = false;
+            *has_globstar = false;
+        };
+
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    if let Some(escaped) = chars.next()
+                        && !seen_wildcard
+                        && !seg_has_wildcard
+                    {
+                        seg_literal.push(escaped);
+                    }
+                }
+                '/' => {
+                    finish_segment(
+                        &mut seg_literal,
+                        &mut seg_has_wildcard,
+                        &mut seg_has_globstar,
+                        &mut leading_literals,
+                        &mut seen_wildcard,
+                        &mut has_globstar_tail,
+                        &mut total_segments,
+                    );
+                }
+                '*' => {
+                    seg_has_wildcard = true;
+                    if chars.peek() == Some(&'*') {
+                        seg_has_globstar = true;
+                    }
+                }
+                '?' | '[' | '{' | '}' => {
+                    seg_has_wildcard = true;
+                }
+                literal => {
+                    if !seen_wildcard && !seg_has_wildcard {
+                        seg_literal.push(literal);
+                    }
+                }
+            }
+        }
+
+        finish_segment(
+            &mut seg_literal,
+            &mut seg_has_wildcard,
+            &mut seg_has_globstar,
+            &mut leading_literals,
+            &mut seen_wildcard,
+            &mut has_globstar_tail,
+            &mut total_segments,
+        );
+
+        if leading_literals.is_empty() {
+            return None;
+        }
+        Some(Self {
+            leading_literals,
+            total_segments,
+            has_globstar_tail,
+        })
+    }
+
+    fn may_match_descendant_of(&self, dir_rel_path: &str) -> bool {
+        if dir_rel_path.is_empty() {
+            return false;
+        }
+        let mut dir_depth: usize = 0;
+        for (index, dir_segment) in dir_rel_path.split('/').enumerate() {
+            dir_depth = dir_depth.saturating_add(1);
+            if let Some(expected_literal) = self.leading_literals.get(index)
+                && dir_segment != expected_literal
+            {
+                return false;
+            }
+        }
+        if dir_depth < self.leading_literals.len() {
+            return true;
+        }
+        if self.has_globstar_tail {
+            return true;
+        }
+        dir_depth < self.total_segments
+    }
+}
+
 /// Compiled rule for exclude lists and `.gitignore` matching.
 #[derive(Debug, Clone)]
 pub(crate) struct ExcludeRule {
     pub(crate) negated: bool,
     pub(crate) dir_only: bool,
     pub(crate) match_basename_only: bool,
+    /// Literal directory prefix for nested `.gitignore` rules (never interpolated into glob syntax,
+    /// so directory names containing `[id]`, `{a}`, `*`, or `?` cannot inject glob metacharacters).
+    base_prefix: Option<String>,
+    negated_descendant_scope: Option<DescendantScope>,
     nfa: GlobNfa,
 }
 
 impl ExcludeRule {
-    /// Parses an exclude or `.gitignore` rule, optionally scoped beneath `base_prefix`
-    /// (`""` for workspace root, `"sub/dir"` for a nested `.gitignore`).
+    /// Parses an exclude or `.gitignore` rule, optionally scoped beneath literal directory
+    /// `base_prefix` (`""` / `None` for workspace root, `"sub/dir"` for a nested `.gitignore`).
     pub(crate) fn parse(raw_pattern: &str, base_prefix: Option<&str>) -> Option<Self> {
         if raw_pattern.is_empty() || raw_pattern.len() > MAX_GLOB_PATTERN_BYTES {
             return None;
@@ -114,27 +242,33 @@ impl ExcludeRule {
 
         let has_slash = core_pattern.contains('/');
         let match_basename_only = !anchored && !has_slash;
+        let normalized_prefix = base_prefix
+            .filter(|prefix| !prefix.is_empty())
+            .map(str::to_owned);
 
-        let effective_pattern = match base_prefix {
-            Some(prefix) if !prefix.is_empty() => {
-                if match_basename_only {
-                    // Basename rule inside a subdirectory applies only to descendants of `prefix`.
-                    format!("{prefix}/**/{core_pattern}")
-                } else {
-                    format!("{prefix}/{core_pattern}")
-                }
-            }
-            _ => core_pattern.to_owned(),
-        };
+        let nfa = GlobNfa::compile(core_pattern)?;
+        let negated_descendant_scope =
+            if negated && !match_basename_only && normalized_prefix.is_none() {
+                DescendantScope::parse(core_pattern)
+            } else {
+                None
+            };
 
-        let effective_basename_only = match_basename_only && base_prefix.is_none_or(str::is_empty);
-        let nfa = GlobNfa::compile(&effective_pattern)?;
         Some(Self {
             negated,
             dir_only,
-            match_basename_only: effective_basename_only,
+            match_basename_only,
+            base_prefix: normalized_prefix,
+            negated_descendant_scope,
             nfa,
         })
+    }
+
+    /// Returns `true` if this negated rule explicitly targets a descendant beneath `dir_rel_path`.
+    pub(crate) fn may_unexclude_descendant_of(&self, dir_rel_path: &str) -> bool {
+        self.negated_descendant_scope
+            .as_ref()
+            .is_some_and(|scope| scope.may_match_descendant_of(dir_rel_path))
     }
 
     /// Returns `true` if this rule's positive pattern matches `(rel_path, basename, is_dir)`.
@@ -145,10 +279,22 @@ impl ExcludeRule {
         if rel_path.len() > MAX_PATH_BYTES {
             return false;
         }
+        let scoped_path = match self.base_prefix.as_deref() {
+            Some(prefix) => {
+                let Some(rest) = rel_path.strip_prefix(prefix) else {
+                    return false;
+                };
+                let Some(relative) = rest.strip_prefix('/') else {
+                    return false;
+                };
+                relative
+            }
+            None => rel_path,
+        };
         if self.match_basename_only {
             self.nfa.is_match(basename)
         } else {
-            self.nfa.is_match(rel_path)
+            self.nfa.is_match(scoped_path)
         }
     }
 }

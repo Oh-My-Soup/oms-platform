@@ -460,3 +460,209 @@ fn glob_match_handles_pathological_patterns_in_linear_time() {
         "pathological brace glob took too long: {elapsed_braces:?}"
     );
 }
+
+#[test]
+fn walk_confined_treats_glob_metacharacters_in_directory_names_literally_for_nested_gitignore() {
+    let ws = TempWorkspace::new("meta-dirs");
+    // Next.js / SvelteKit bracket dirs, unclosed bracket/brace dirs, and brace/question-mark dirs.
+    for dir in [
+        "app/[id]/nested",
+        "app/i",
+        "pages/[...slug]",
+        "[unclosed",
+        "dir{1}",
+        "pkg?",
+        "pkgA",
+    ] {
+        fs::create_dir_all(ws.path().join(dir)).unwrap();
+    }
+
+    fs::write(
+        ws.path().join("app/[id]/.gitignore"),
+        b"*.log\n/local.txt\n",
+    )
+    .unwrap();
+    fs::write(ws.path().join("app/[id]/debug.log"), b"ignored").unwrap();
+    fs::write(ws.path().join("app/[id]/nested/deep.log"), b"ignored").unwrap();
+    fs::write(ws.path().join("app/[id]/local.txt"), b"ignored").unwrap();
+    fs::write(ws.path().join("app/[id]/nested/local.txt"), b"keep").unwrap();
+    fs::write(ws.path().join("app/[id]/page.tsx"), b"keep").unwrap();
+    // Sibling `app/i` would match character class `[id]` if prefix were not treated literally!
+    fs::write(ws.path().join("app/i/debug.log"), b"visible").unwrap();
+
+    fs::write(ws.path().join("pages/[...slug]/.gitignore"), b"*.tmp\n").unwrap();
+    fs::write(ws.path().join("pages/[...slug]/a.tmp"), b"ignored").unwrap();
+    fs::write(ws.path().join("pages/[...slug]/index.ts"), b"keep").unwrap();
+
+    // Unclosed `[` in directory name must NOT fail glob compilation or drop nested rules.
+    fs::write(ws.path().join("[unclosed/.gitignore"), b"*.secret\n").unwrap();
+    fs::write(ws.path().join("[unclosed/a.secret"), b"ignored").unwrap();
+    fs::write(ws.path().join("[unclosed/ok.txt"), b"keep").unwrap();
+
+    fs::write(ws.path().join("dir{1}/.gitignore"), b"*.bak\n").unwrap();
+    fs::write(ws.path().join("dir{1}/a.bak"), b"ignored").unwrap();
+    fs::write(ws.path().join("dir{1}/ok.txt"), b"keep").unwrap();
+
+    // `pkg?` must not match sibling `pkgA`.
+    fs::write(ws.path().join("pkg?/.gitignore"), b"*.gen\n").unwrap();
+    fs::write(ws.path().join("pkg?/a.gen"), b"ignored").unwrap();
+    fs::write(ws.path().join("pkg?/ok.txt"), b"keep").unwrap();
+    fs::write(ws.path().join("pkgA/a.gen"), b"visible").unwrap();
+
+    #[cfg(unix)]
+    {
+        // On Unix `*` is a legal filename character; `src/*/.gitignore` must NEVER escape to
+        // sibling `src/other/`.
+        fs::create_dir_all(ws.path().join("src/*")).unwrap();
+        fs::create_dir_all(ws.path().join("src/other")).unwrap();
+        fs::write(ws.path().join("src/*/.gitignore"), b"*.out\n").unwrap();
+        fs::write(ws.path().join("src/*/a.out"), b"ignored").unwrap();
+        fs::write(ws.path().join("src/*/keep.rs"), b"keep").unwrap();
+        fs::write(ws.path().join("src/other/a.out"), b"visible").unwrap();
+    }
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let report = walk_confined(&root, &WalkConfig::default()).unwrap();
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+
+    assert!(!paths.contains(&"app/[id]/debug.log"));
+    assert!(!paths.contains(&"app/[id]/nested/deep.log"));
+    assert!(!paths.contains(&"app/[id]/local.txt"));
+    assert!(paths.contains(&"app/[id]/nested/local.txt"));
+    assert!(paths.contains(&"app/[id]/page.tsx"));
+    assert!(paths.contains(&"app/i/debug.log"));
+
+    assert!(!paths.contains(&"pages/[...slug]/a.tmp"));
+    assert!(paths.contains(&"pages/[...slug]/index.ts"));
+
+    assert!(!paths.contains(&"[unclosed/a.secret"));
+    assert!(paths.contains(&"[unclosed/ok.txt"));
+
+    assert!(!paths.contains(&"dir{1}/a.bak"));
+    assert!(paths.contains(&"dir{1}/ok.txt"));
+
+    assert!(!paths.contains(&"pkg?/a.gen"));
+    assert!(paths.contains(&"pkg?/ok.txt"));
+    assert!(paths.contains(&"pkgA/a.gen"));
+
+    #[cfg(unix)]
+    {
+        assert!(!paths.contains(&"src/*/a.out"));
+        assert!(paths.contains(&"src/*/keep.rs"));
+        assert!(paths.contains(&"src/other/a.out"));
+    }
+}
+
+#[test]
+fn walk_confined_combines_exclude_negation_with_gitignore_and_skips_ignored_directories() {
+    let ws = TempWorkspace::new("combined-negation");
+    fs::create_dir_all(ws.path().join("build")).unwrap();
+    fs::create_dir_all(ws.path().join("node_modules")).unwrap();
+    fs::create_dir_all(ws.path().join("target/sub")).unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+
+    // `.gitignore` excludes `*.log` (except `important.log`), `build/`, and `node_modules/`.
+    fs::write(
+        ws.path().join(".gitignore"),
+        b"*.log\n!important.log\nbuild/\nnode_modules/\n",
+    )
+    .unwrap();
+
+    // `build/important.log` MUST NOT be re-included because its parent dir `build/` is ignored.
+    fs::write(ws.path().join("important.log"), b"root keep").unwrap();
+    fs::write(ws.path().join("debug.log"), b"root ignore").unwrap();
+    fs::write(ws.path().join("build/important.log"), b"must stay ignored").unwrap();
+    fs::write(ws.path().join("src/main.rs"), b"fn main() {}").unwrap();
+
+    // Populate `node_modules/` with more files than a small `scan_budget` (1,024 for max_entries=10):
+    // walk MUST NOT descend into `node_modules/` or exhaust scan budget.
+    for index in 0..1_500_usize {
+        fs::write(
+            ws.path().join(format!("node_modules/pkg_{index:04}.js")),
+            b"module.exports = {};",
+        )
+        .unwrap();
+    }
+
+    // `target/` is excluded via `exclude_patterns`, with targeted re-inclusion `!target/keep.json`
+    // and `!target/sub/ok.json`, while `.gitignore` is ALSO active and excludes `target/drop.log`.
+    fs::write(ws.path().join("target/out.bin"), b"ignored").unwrap();
+    fs::write(ws.path().join("target/keep.json"), b"{}").unwrap();
+    fs::write(ws.path().join("target/drop.log"), b"ignored by gitignore").unwrap();
+    fs::write(ws.path().join("target/sub/ok.json"), b"{}").unwrap();
+    fs::write(ws.path().join("target/sub/other.bin"), b"ignored").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let cfg = WalkConfig {
+        max_entries: 10,
+        exclude_patterns: vec![
+            "target/".to_owned(),
+            "!target/keep.json".to_owned(),
+            "!target/sub/ok.json".to_owned(),
+        ],
+        ..WalkConfig::default()
+    };
+
+    let report = walk_confined(&root, &cfg).unwrap();
+    assert!(
+        !report.truncated,
+        "ignored node_modules/ must not exhaust scan budget: {report:?}"
+    );
+    assert_eq!(report.limit_reason, None);
+
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "important.log",
+            "src",
+            "src/main.rs",
+            "target/keep.json",
+            "target/sub/ok.json",
+        ]
+    );
+}
+
+#[test]
+fn walk_confined_bounds_per_dir_listing_and_stack_buffering_to_scan_budget() {
+    let ws = TempWorkspace::new("budget-bound");
+    // Create a multi-level tree where each directory has > 1,200 entries (exceeding the minimum
+    // scan_budget of 1,024 for max_entries = 5).
+    fs::create_dir_all(ws.path().join("a_sub")).unwrap();
+    for index in 0..1_300_usize {
+        fs::write(ws.path().join(format!("root_{index:04}.txt")), b"r").unwrap();
+        fs::write(ws.path().join(format!("a_sub/child_{index:04}.txt")), b"c").unwrap();
+    }
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let cfg = WalkConfig {
+        max_entries: 5,
+        ..WalkConfig::default()
+    };
+    let report = walk_confined(&root, &cfg).unwrap();
+    assert_eq!(report.entries.len(), 5);
+    assert!(report.truncated);
+    assert_eq!(report.limit_reason, Some(WalkLimitReason::MaxEntries));
+
+    // When all scanned entries are excluded, walk stops cleanly at scan_budget without listing
+    // unbounded entries per directory.
+    let excluded_cfg = WalkConfig {
+        max_entries: 5,
+        exclude_patterns: vec!["*.txt".to_owned()],
+        ..WalkConfig::default()
+    };
+    let excluded_report = walk_confined(&root, &excluded_cfg).unwrap();
+    assert!(excluded_report.truncated);
+    assert_eq!(
+        excluded_report.limit_reason,
+        Some(WalkLimitReason::MaxScannedEntries)
+    );
+}
