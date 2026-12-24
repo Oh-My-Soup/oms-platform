@@ -16,7 +16,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
 };
 
-use crate::{PtyError, PtyExitStatus, PtySize};
+use crate::{PtyCommand, PtyError, PtyExitStatus, PtySize};
 
 #[derive(Debug)]
 pub(crate) struct Master {
@@ -410,6 +410,25 @@ impl Slave {
             Stdio::from(stdout),
             Stdio::from(self.file),
         ))
+    }
+
+    pub(crate) fn spawn(self, command: &PtyCommand) -> Result<ChildProcess, PtyError> {
+        let mut std_command = Command::new(command.get_program());
+        std_command.args(command.get_args());
+        if let Some(dir) = command.get_current_dir() {
+            std_command.current_dir(dir);
+        }
+        if command.is_env_cleared() {
+            std_command.env_clear();
+        }
+        for (key, maybe_value) in command.get_envs() {
+            if let Some(value) = maybe_value {
+                std_command.env(key, value);
+            } else {
+                std_command.env_remove(key);
+            }
+        }
+        self.spawn_command(&mut std_command)
     }
 
     pub(crate) fn spawn_command(self, command: &mut Command) -> Result<ChildProcess, PtyError> {

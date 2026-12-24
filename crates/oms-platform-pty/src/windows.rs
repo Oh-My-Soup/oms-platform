@@ -7,11 +7,9 @@
 )]
 
 use std::{
-    collections::BTreeMap,
-    ffi::{OsStr, OsString, c_void},
+    ffi::{OsStr, c_void},
     fs::File,
     io::{self, ErrorKind, Read, Write},
-    iter,
     os::windows::{
         ffi::OsStrExt as _,
         io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
@@ -43,7 +41,10 @@ use windows_sys::{
     core::HRESULT,
 };
 
-use crate::{PtyError, PtyExitStatus, PtySize};
+use crate::{
+    PtyCommand, PtyError, PtyExitStatus, PtySize,
+    command::{build_windows_command_line, build_windows_environment_block},
+};
 
 /// RAII owner of a Windows `ConPTY` `HPCON` pseudoconsole handle.
 #[derive(Debug)]
@@ -106,9 +107,13 @@ impl Drop for ConPtyHandle {
 
 #[derive(Debug)]
 pub(crate) struct Master {
-    console: Arc<ConPtyHandle>,
-    input: File,
+    // Field drop order is critical (Rust drops fields strictly in declaration order):
+    // `output` and `input` MUST be closed before `console` drops and invokes `ClosePseudoConsole`.
+    // Calling `ClosePseudoConsole` while the host read end of the output pipe (`output`) is still
+    // open and undrained deadlocks on Windows 10 and Windows 11 < 24H2.
     output: File,
+    input: File,
+    console: Arc<ConPtyHandle>,
 }
 
 #[derive(Debug)]
@@ -145,9 +150,9 @@ pub(crate) fn open_pty(size: PtySize) -> Result<(Master, Slave), PtyError> {
     drop(pty_output_write);
 
     let master = Master {
-        console: Arc::clone(&console),
-        input: File::from(host_input_write),
         output: File::from(host_output_read),
+        input: File::from(host_input_write),
+        console: Arc::clone(&console),
     };
     let slave = Slave { console };
     Ok((master, slave))
@@ -241,7 +246,7 @@ impl Slave {
     )]
     pub(crate) fn into_stdio(self) -> Result<Stdio, PtyError> {
         Err(PtyError::UnsupportedPlatform {
-            reason: "Windows ConPTY attaches children via spawn_command rather than Stdio handles",
+            reason: "Windows ConPTY attaches children via PtySlave::spawn rather than Stdio handles",
         })
     }
 
@@ -251,13 +256,13 @@ impl Slave {
     )]
     pub(crate) fn into_stdio_triplet(self) -> Result<(Stdio, Stdio, Stdio), PtyError> {
         Err(PtyError::UnsupportedPlatform {
-            reason: "Windows ConPTY attaches children via spawn_command rather than Stdio handles",
+            reason: "Windows ConPTY attaches children via PtySlave::spawn rather than Stdio handles",
         })
     }
 
-    pub(crate) fn spawn_command(self, command: &Command) -> Result<ChildProcess, PtyError> {
-        let mut cmd_line = build_command_line(command)?;
-        let env_block = build_environment_block(command)?;
+    pub(crate) fn spawn(self, command: &PtyCommand) -> Result<ChildProcess, PtyError> {
+        let mut cmd_line = build_windows_command_line(command)?;
+        let env_block = build_windows_environment_block(command)?;
         let current_dir = command
             .get_current_dir()
             .map(Path::as_os_str)
@@ -312,6 +317,13 @@ impl Slave {
         Ok(ChildProcess {
             handle,
             pid: process_info.dwProcessId,
+        })
+    }
+
+    pub(crate) fn spawn_command(self, _command: &Command) -> Result<ChildProcess, PtyError> {
+        drop(self);
+        Err(PtyError::UnsupportedPlatform {
+            reason: "std::process::Command does not expose env_clear() on stable Rust; use PtySlave::spawn(&PtyCommand) on Windows ConPTY",
         })
     }
 
@@ -519,93 +531,6 @@ fn to_wide_nul(text: &OsStr) -> Result<Vec<u16>, PtyError> {
     }
     wide.push(0);
     Ok(wide)
-}
-
-fn build_command_line(command: &Command) -> Result<Vec<u16>, PtyError> {
-    let mut line = Vec::new();
-    push_quoted_arg(&mut line, command.get_program())?;
-    for arg in command.get_args() {
-        line.push(u16::from(b' '));
-        push_quoted_arg(&mut line, arg)?;
-    }
-    line.push(0);
-    Ok(line)
-}
-
-fn push_quoted_arg(line: &mut Vec<u16>, word: &OsStr) -> Result<(), PtyError> {
-    const QUOTE: u16 = 0x0022;
-    const BACKSLASH: u16 = 0x005C;
-
-    let units: Vec<u16> = word.encode_wide().collect();
-    if units.contains(&0) {
-        return Err(io_err(
-            "command line encoding",
-            io::Error::new(ErrorKind::InvalidInput, "argument contains a NUL character"),
-        ));
-    }
-    let needs_quoting = units.is_empty()
-        || units
-            .iter()
-            .any(|unit| matches!(*unit, 0x20 | 0x09 | 0x0A | 0x0B | QUOTE));
-    if !needs_quoting {
-        line.extend(units);
-        return Ok(());
-    }
-    line.push(QUOTE);
-    let mut backslashes: usize = 0;
-    for unit in units {
-        if unit == BACKSLASH {
-            backslashes = backslashes.saturating_add(1);
-        } else {
-            if unit == QUOTE {
-                line.extend(iter::repeat_n(BACKSLASH, backslashes.saturating_add(1)));
-            }
-            backslashes = 0;
-        }
-        line.push(unit);
-    }
-    line.extend(iter::repeat_n(BACKSLASH, backslashes));
-    line.push(QUOTE);
-    Ok(())
-}
-
-fn build_environment_block(command: &Command) -> Result<Vec<u16>, PtyError> {
-    let mut merged: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
-    for (key, value) in std::env::vars_os() {
-        let folded = key.to_string_lossy().to_ascii_uppercase();
-        merged.insert(folded, (key, value));
-    }
-    for (key, maybe_value) in command.get_envs() {
-        let folded = key.to_string_lossy().to_ascii_uppercase();
-        if let Some(value) = maybe_value {
-            merged.insert(folded, (key.to_os_string(), value.to_os_string()));
-        } else {
-            merged.remove(&folded);
-        }
-    }
-
-    let mut block = Vec::new();
-    for (key, value) in merged.into_values() {
-        let start = block.len();
-        block.extend(key.encode_wide());
-        block.push(u16::from(b'='));
-        block.extend(value.encode_wide());
-        if block.get(start..).is_some_and(|entry| entry.contains(&0)) {
-            return Err(io_err(
-                "environment encoding",
-                io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "environment entry contains a NUL character",
-                ),
-            ));
-        }
-        block.push(0);
-    }
-    if block.is_empty() {
-        block.push(0);
-    }
-    block.push(0);
-    Ok(block)
 }
 
 const fn io_err(context: &'static str, source: io::Error) -> PtyError {

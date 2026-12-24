@@ -14,6 +14,7 @@
 #![deny(unsafe_code)]
 #![warn(clippy::arithmetic_side_effects)]
 
+mod command;
 #[cfg(unix)]
 mod unix;
 #[cfg(not(any(unix, windows)))]
@@ -32,6 +33,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub use self::command::PtyCommand;
 #[cfg(unix)]
 use self::unix as system;
 #[cfg(not(any(unix, windows)))]
@@ -356,13 +358,30 @@ impl PtySlave {
 
     /// Spawns `command` attached to this PTY slave and drops the parent's slave handle.
     ///
+    /// This is the preferred cross-platform spawning entry point because [`PtyCommand`] tracks
+    /// [`PtyCommand::env_clear`] explicitly across both Unix and Windows `ConPTY`.
+    ///
+    /// On Unix, the child starts a new session (`setsid`) with this slave as its controlling
+    /// terminal (`TIOCSCTTY`) and standard streams (`stdin`, `stdout`, `stderr`).
+    /// On Windows, the child is spawned via `CreateProcessW` with
+    /// `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` and a Unicode environment block honoring
+    /// [`PtyCommand::is_env_cleared`].
+    pub fn spawn(self, command: &PtyCommand) -> Result<PtyChild, PtyError> {
+        self.0.spawn(command).map(PtyChild)
+    }
+
+    /// Spawns a [`std::process::Command`] attached to this PTY slave and drops the parent's slave
+    /// handle.
+    ///
     /// On Unix, the child starts a new session (`setsid`) with this slave as its controlling
     /// terminal (`TIOCSCTTY`) and standard streams (`stdin`, `stdout`, `stderr`), and the parent's
     /// slave descriptors on `command` are immediately cleared so [`PtyMaster`] receives EOF as
     /// soon as the child exits.
     ///
-    /// On Windows, the child is spawned via `CreateProcessW` with
-    /// `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`.
+    /// On Windows `ConPTY`, this method fails closed with [`PtyError::UnsupportedPlatform`]
+    /// because [`std::process::Command::get_envs`] does not expose whether `env_clear()` was
+    /// called on stable Rust, making ambient environment scrubbing unenforceable. Use
+    /// [`PtySlave::spawn`] with [`PtyCommand`] for cross-platform spawning.
     pub fn spawn_command(self, command: &mut Command) -> Result<PtyChild, PtyError> {
         self.0.spawn_command(command).map(PtyChild)
     }

@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::{PtyError, PtyExitStatus, PtySize};
+use crate::{PtyCommand, PtyError, PtyExitStatus, PtySize};
 
 const REASON: &str = "pseudoterminals are only supported on Unix and Windows";
 
@@ -97,6 +97,10 @@ impl Slave {
     }
 
     pub(crate) fn into_stdio_triplet(self) -> Result<(Stdio, Stdio, Stdio), PtyError> {
+        Err(PtyError::UnsupportedPlatform { reason: REASON })
+    }
+
+    pub(crate) fn spawn(self, _command: &PtyCommand) -> Result<ChildProcess, PtyError> {
         Err(PtyError::UnsupportedPlatform { reason: REASON })
     }
 

@@ -3,8 +3,8 @@
 use std::io::{ErrorKind, Read, Write};
 
 use oms_platform_pty::{
-    DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, MAX_PTY_DIMENSION, MIN_PTY_DIMENSION, PtyError, PtySize,
-    open_pty,
+    DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, MAX_PTY_DIMENSION, MIN_PTY_DIMENSION, PtyCommand, PtyError,
+    PtySize, open_pty,
 };
 
 #[test]
@@ -246,4 +246,37 @@ fn pty_descriptors_do_not_leak_across_unrelated_child_exec() {
     unrelated.kill().unwrap();
     let status = unrelated.wait().unwrap();
     assert!(!status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_spawn_honors_env_clear_and_explicit_environment_overrides() {
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "expected cargo test parent environment variable CARGO_MANIFEST_DIR to be set"
+    );
+
+    let pair = open_pty(PtySize::default()).unwrap();
+    let (mut master, slave) = pair.into_parts();
+
+    let mut command = PtyCommand::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "printf 'manifest=%s;home=%s;explicit=%s;prior=%s\\n' \"${CARGO_MANIFEST_DIR:-unset}\" \"${HOME:-unset}\" \"${OMS_EXPLICIT:-unset}\" \"${OMS_BEFORE_CLEAR:-unset}\"",
+        ])
+        .env("OMS_BEFORE_CLEAR", "must-not-appear")
+        .env_clear()
+        .env("OMS_EXPLICIT", "visible");
+
+    let mut child = slave.spawn(&command).unwrap();
+    let mut output = String::new();
+    master.read_to_string(&mut output).unwrap();
+    let status = child.wait().unwrap();
+
+    assert!(status.success(), "unexpected status: {status:?}");
+    assert!(
+        output.contains("manifest=unset;home=unset;explicit=visible;prior=unset"),
+        "expected cleared parent environment with explicit variable, got {output:?}"
+    );
 }
