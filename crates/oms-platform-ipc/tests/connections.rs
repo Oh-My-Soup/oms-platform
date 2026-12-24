@@ -177,6 +177,60 @@ async fn socket_and_directory_are_private_and_an_old_socket_is_replaced() {
     assert!(LocalListener::bind(&linked_dir.join("test.sock")).is_err());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_listener_refuses_a_second_listener_on_the_same_path() {
+    use std::os::unix::net::UnixListener;
+
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("live.sock");
+    let mut first = LocalListener::bind(&path).unwrap();
+
+    let second = LocalListener::bind(&path).unwrap_err();
+    assert_eq!(second.kind(), ErrorKind::AddrInUse);
+
+    let (accepted, connected) = tokio::join!(first.accept(), LocalStream::connect(&path));
+    accepted.unwrap();
+    connected.unwrap();
+
+    drop(first);
+    assert_eq!(
+        fs::read_dir(root.path()).unwrap().count(),
+        0,
+        "dropping the listener must remove both the socket and its lock file"
+    );
+    drop(LocalListener::bind(&path).unwrap());
+
+    // A live listener started outside LocalListener holds no lock file and must also not be unlinked.
+    let external = UnixListener::bind(&path).unwrap();
+    let conflict = LocalListener::bind(&path).unwrap_err();
+    assert_eq!(conflict.kind(), ErrorKind::AddrInUse);
+    assert!(fs::symlink_metadata(&path).is_ok());
+    drop(external);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_a_displaced_listener_keeps_a_replacement_socket() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("displaced.sock");
+    let first = LocalListener::bind(&path).unwrap();
+
+    fs::remove_file(&path).unwrap();
+    let replacement = UnixListener::bind(&path).unwrap();
+
+    drop(first);
+
+    assert!(
+        fs::symlink_metadata(&path).is_ok(),
+        "dropping the displaced listener removed the replacement socket"
+    );
+    let _client = UnixStream::connect(&path).unwrap();
+    let _accepted = replacement.accept().unwrap();
+}
+
 /// See the test above for Unix. Wine 10 ignores the flag for the first pipe instance.
 #[cfg(windows)]
 #[tokio::test]
