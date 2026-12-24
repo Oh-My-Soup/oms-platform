@@ -30,6 +30,7 @@ use windows_sys::Win32::{
 };
 
 use crate::{
+    atomic_file::symlink_refused,
     paths::wide_path,
     windows::{LocalDescriptor, ObjectSecurity, Sid, error_from},
 };
@@ -208,8 +209,12 @@ fn set_rules(file: &File, descriptor: &LocalDescriptor) -> io::Result<()> {
 }
 
 pub(super) fn check_owner_only(path: &Path) -> io::Result<()> {
+    let file = open_for_rules(path, 0)?;
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(symlink_refused(path));
+    }
     let user = Sid::current_user()?;
-    let security = ObjectSecurity::of_file(open_for_rules(path, 0)?.as_handle())?;
+    let security = ObjectSecurity::of_file(file.as_handle())?;
     if !security.has_trusted_owner(&user)? {
         return Err(foreign_owner());
     }
@@ -238,13 +243,6 @@ pub(super) fn check_private(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn symlink_refused(path: &Path) -> io::Error {
-    io::Error::new(
-        ErrorKind::InvalidInput,
-        format!("`{}` is a symlink", path.display()),
-    )
 }
 
 fn foreign_owner() -> io::Error {
@@ -379,12 +377,16 @@ mod tests {
         fs::write(&open_file, "secret").unwrap();
 
         let assert_refused = |link: &Path| {
-            let error = private::check_private(link).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::InvalidInput);
-            assert_eq!(
-                error.to_string(),
-                format!("`{}` is a symlink", link.display())
-            );
+            let checks: [fn(&Path) -> io::Result<()>; 2] =
+                [private::check_private, private::check_owner_only];
+            for check in checks {
+                let error = check(link).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                assert_eq!(
+                    error.to_string(),
+                    format!("`{}` is a symlink", link.display())
+                );
+            }
         };
 
         // A junction needs no privilege.

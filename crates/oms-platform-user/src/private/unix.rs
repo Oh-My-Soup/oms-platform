@@ -7,7 +7,10 @@ use std::{
     path::Path,
 };
 
-use crate::{atomic_file::refuse_link, unix::effective_user_id};
+use crate::{
+    atomic_file::{refuse_link, symlink_refused},
+    unix::effective_user_id,
+};
 
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
@@ -68,13 +71,18 @@ pub(super) fn restrict_existing(path: &Path) -> io::Result<()> {
 
 pub(super) fn check_owner_only(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(symlink_refused(path));
+    }
     check_owner_and_mode(meta.uid(), effective_user_id(), meta.mode())
 }
 pub(super) fn check_private(path: &Path) -> io::Result<()> {
     const ACCESSIBLE_BY_OTHERS: u32 = 0o077;
 
-    refuse_link(path)?;
     let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(symlink_refused(path));
+    }
     check_owner_and_mode(meta.uid(), effective_user_id(), meta.mode())?;
     if meta.mode() & ACCESSIBLE_BY_OTHERS != 0 {
         return Err(io::Error::new(
@@ -166,6 +174,34 @@ mod tests {
         }
 
         let error = private::check_private(&link).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            format!("`{}` is a symlink", link.display())
+        );
+    }
+
+    #[test]
+    fn links_are_not_owner_only() {
+        let root = TempDir::new().unwrap();
+        let target = root.path().join("target");
+        fs::write(&target, "content").unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
+        let link = root.path().join("link");
+        symlink(&target, &link).unwrap();
+        // Links have their own mode on macOS, and 0o755 would pass the mode check.
+        #[cfg(target_os = "macos")]
+        {
+            let changed = std::process::Command::new("/bin/chmod")
+                .args(["-h", "755"])
+                .arg(&link)
+                .status()
+                .unwrap();
+            assert!(changed.success());
+            assert_eq!(mode_of(&link), 0o755);
+        }
+
+        let error = private::check_owner_only(&link).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             error.to_string(),
