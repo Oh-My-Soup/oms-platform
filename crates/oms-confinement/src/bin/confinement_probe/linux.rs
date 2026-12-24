@@ -9,6 +9,7 @@ pub(crate) fn run(name: &str, args: &[String]) -> bool {
         "dangerous-syscalls" => dangerous_syscalls(),
         "sysv-ipc" => sysv_ipc(),
         "scheduling-priority" => scheduling_priority(args),
+        "fork-in-new-group" => fork_in_new_group(),
         _ => return false,
     }
     true
@@ -273,4 +274,52 @@ fn scheduling_priority(args: &[String]) {
     let affinity_self =
         unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const cpu_set) };
     report("SCHED_SETAFFINITY_SELF", affinity_self.into());
+}
+
+/// Fork a child into its own process group inside this session and continuously fork short-lived
+/// grandchildren for up to a few seconds so session cleanup must stop the group cleanly.
+fn fork_in_new_group() {
+    use std::io::Write as _;
+
+    // SAFETY: single-threaded helper process; child performs only basic syscalls and `_exit`.
+    let group_leader = unsafe { libc::fork() };
+    assert!(group_leader >= 0, "fork group leader");
+    if group_leader == 0 {
+        // SAFETY: `setpgid(0, 0)` takes only integer arguments and creates a new group in this
+        // session because this process is not the session leader.
+        let status = unsafe { libc::setpgid(0, 0) };
+        if status != 0 {
+            // SAFETY: `_exit` terminates the child immediately without touching shared state.
+            unsafe { libc::_exit(2) };
+        }
+        // Run relay-forking chains inside the new process group so per-PID `/proc` scans race
+        // against newly forked PIDs unless the whole process group is stopped and killed together.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        for _ in 0..4 {
+            // SAFETY: single-threaded child process.
+            let worker = unsafe { libc::fork() };
+            if worker == 0 {
+                while std::time::Instant::now() < deadline {
+                    // SAFETY: single-threaded worker process.
+                    let next = unsafe { libc::fork() };
+                    if next > 0 {
+                        // SAFETY: `_exit` ends the parent so the child keeps relaying with a fresh PID.
+                        unsafe { libc::_exit(0) };
+                    }
+                    if next < 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                // SAFETY: `_exit` ends the worker at once.
+                unsafe { libc::_exit(0) };
+            }
+        }
+        println!("FORKING:{}:{}", process::id(), process::id());
+        let _ = io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        // SAFETY: `_exit` ends the group leader at once.
+        unsafe { libc::_exit(0) };
+    }
+
+    std::thread::sleep(std::time::Duration::from_secs(4));
 }

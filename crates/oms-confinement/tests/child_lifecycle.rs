@@ -103,6 +103,54 @@ async fn process_groups_of_a_confined_child_are_killed_with_it() {
     assert!(stops(grouped).await, "the other process group survived");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killing_a_session_stops_a_forking_process_group() {
+    let policy = ConfinementPolicy::new(PROBE, "domain-forking-group")
+        .with_allow_subprocess(true)
+        .with_allow_process_groups(true);
+    let mut child = spawn_confined(&policy, ["fork-in-new-group"]).expect("spawn confined probe");
+    let leader = child.id().expect("leader pid");
+    let group_leader = read_pid(child.take_stdout()).await;
+    assert_ne!(group_leader, leader);
+    assert_eq!(process_group_of(group_leader), group_leader);
+
+    let started = std::time::Instant::now();
+    let killed = child.kill_tree().await.expect("kill_tree");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "kill_tree took {:?}; session cleanup looped against the forking process group",
+        started.elapsed()
+    );
+    assert!(!killed.success());
+    assert!(stops(group_leader).await, "forking group leader survived");
+
+    // Verify no live processes remain in the confined session.
+    for entry in std::fs::read_dir("/proc").expect("read /proc") {
+        let entry = entry.expect("proc entry");
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_none_or(|digits| digits.parse::<u32>().is_err())
+        {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(after) = stat.rsplit(')').next() else {
+            continue;
+        };
+        let mut fields = after.split_ascii_whitespace();
+        let state = fields.next();
+        let session = fields.nth(2).and_then(|val| val.parse::<u32>().ok());
+        assert!(
+            session != Some(leader) || matches!(state, Some("Z" | "X" | "x")),
+            "session {leader} still has live process: {stat}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_confined_child_dies_with_the_program_that_started_it() {
     if wine::has_no_sandbox() {
