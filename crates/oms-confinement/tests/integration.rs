@@ -590,6 +590,48 @@ async fn sysv_ipc_syscalls_return_eperm_in_live_kernel() {
 }
 
 #[tokio::test]
+async fn scheduling_and_priority_changes_on_other_processes_return_eperm() {
+    let exe = probe_bin();
+    let target = oms_confinement::spawn_clean_env(
+        &exe,
+        ["sleep-forever"],
+        None,
+        &[],
+        StdioConfig::NullStdinPipedOutputs,
+    )
+    .expect("spawn target process");
+    let target_pid = target.id().expect("target pid").to_string();
+
+    let policy = ConfinementPolicy::new(&exe, "domain-scheduling-priority");
+    let (stdout, _) = run_probe_output(&policy, &["scheduling-priority", &target_pid]).await;
+    drop(target);
+
+    let kv: HashMap<&str, &str> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    let eperm = libc::EPERM.to_string();
+    for denied in [
+        "SETPRIORITY_OTHER",
+        "SETPRIORITY_USER",
+        "IOPRIO_SET_OTHER",
+        "IOPRIO_SET_USER",
+        "SCHED_SETAFFINITY_OTHER",
+        "SCHED_SETSCHEDULER_OTHER",
+        "SCHED_SETPARAM_OTHER",
+        "SCHED_SETATTR_OTHER",
+    ] {
+        assert_eq!(
+            kv.get(denied).copied(),
+            Some(eperm.as_str()),
+            "{denied} must return EPERM; got {kv:?}"
+        );
+    }
+    assert_eq!(kv.get("SETPRIORITY_SELF").copied(), Some("0"));
+    assert_eq!(kv.get("SCHED_SETAFFINITY_SELF").copied(), Some("0"));
+}
+
+#[tokio::test]
 async fn t1_c3_kill_tree_and_drop_kill_orphaned_grandchild_even_after_leader_wait() {
     let exe = fs::canonicalize(probe_bin()).expect("canonicalize probe_bin");
     let policy =

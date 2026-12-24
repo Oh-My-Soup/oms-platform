@@ -10,7 +10,8 @@ pub(super) mod arch {
     pub(in crate::linux::seccomp) const SYS_CLONE3: u32 = 435;
     pub(in crate::linux::seccomp) const SYS_SOCKETPAIR: u32 = 53;
     pub(in crate::linux::seccomp) const SYS_PRCTL: u32 = 157;
-    pub(in crate::linux::seccomp) const SYS_PRLIMIT64: u32 = 302;
+    pub(in crate::linux::seccomp) const SYS_SETPRIORITY: u32 = 141;
+    pub(in crate::linux::seccomp) const SYS_IOPRIO_SET: u32 = 251;
     pub(in crate::linux::seccomp) const SYS_SETPGID: u32 = 109;
     pub(in crate::linux::seccomp) const SYS_SOCKET: u32 = 41;
     pub(in crate::linux::seccomp) const SYS_IOCTL: u32 = 16;
@@ -139,6 +140,16 @@ pub(super) mod arch {
         469, // file_setattr
     ];
 
+    /// Calls that target the process or thread in their first argument and are allowed only for
+    /// `pid == 0` (the calling process or thread).
+    pub(in crate::linux::seccomp) const SELF_PID_ARG0: &[u32] = &[
+        142, // sched_setparam
+        144, // sched_setscheduler
+        203, // sched_setaffinity
+        302, // prlimit64
+        314, // sched_setattr
+    ];
+
     /// Calls that send a signal to the process or thread in their first argument, except `kill`.
     pub(in crate::linux::seccomp) const SIGNAL_SENDERS: &[u32] = &[
         129, // rt_sigqueueinfo
@@ -157,7 +168,8 @@ pub(super) mod arch {
     pub(in crate::linux::seccomp) const SYS_CLONE3: u32 = 435;
     pub(in crate::linux::seccomp) const SYS_SOCKETPAIR: u32 = 199;
     pub(in crate::linux::seccomp) const SYS_PRCTL: u32 = 167;
-    pub(in crate::linux::seccomp) const SYS_PRLIMIT64: u32 = 261;
+    pub(in crate::linux::seccomp) const SYS_SETPRIORITY: u32 = 140;
+    pub(in crate::linux::seccomp) const SYS_IOPRIO_SET: u32 = 30;
     pub(in crate::linux::seccomp) const SYS_SETPGID: u32 = 154;
     pub(in crate::linux::seccomp) const SYS_SOCKET: u32 = 198;
     pub(in crate::linux::seccomp) const SYS_IOCTL: u32 = 29;
@@ -273,6 +285,16 @@ pub(super) mod arch {
         463, // setxattrat
         466, // removexattrat
         469, // file_setattr
+    ];
+
+    /// Calls that target the process or thread in their first argument and are allowed only for
+    /// `pid == 0` (the calling process or thread).
+    pub(in crate::linux::seccomp) const SELF_PID_ARG0: &[u32] = &[
+        118, // sched_setparam
+        119, // sched_setscheduler
+        122, // sched_setaffinity
+        261, // prlimit64
+        274, // sched_setattr
     ];
 
     /// Calls that send a signal to the process or thread in their first argument, except `kill`.

@@ -4,10 +4,11 @@ use std::{ffi::CString, fs, io, os::unix::ffi::OsStrExt, path::Path, process};
 
 use crate::{errno, format_io_err};
 
-pub(crate) fn run(name: &str, _args: &[String]) -> bool {
+pub(crate) fn run(name: &str, args: &[String]) -> bool {
     match name {
         "dangerous-syscalls" => dangerous_syscalls(),
         "sysv-ipc" => sysv_ipc(),
+        "scheduling-priority" => scheduling_priority(args),
         _ => return false,
     }
     true
@@ -181,4 +182,95 @@ fn sysv_ipc() {
         // SAFETY: `semaphore` was just created by this process, and IPC_RMID ignores extra arguments.
         let _ = unsafe { libc::semctl(semaphore, 0, libc::IPC_RMID) };
     }
+}
+
+/// Try changing scheduling, CPU affinity, nice priority and I/O priority on another process and
+/// on self.
+fn scheduling_priority(args: &[String]) {
+    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    const IOPRIO_WHO_USER: libc::c_int = 3;
+    const IOPRIO_CLASS_IDLE: libc::c_int = 3 << 13;
+    const IOPRIO_CLASS_INVALID: libc::c_int = 7 << 13;
+
+    let target: libc::pid_t = args
+        .get(2)
+        .expect("missing target pid")
+        .parse()
+        .expect("numeric target pid");
+    let target_u32 = u32::try_from(target).expect("positive target pid");
+
+    // SAFETY: setpriority takes only integer arguments and accesses no user memory.
+    let prio_other = unsafe { libc::setpriority(libc::PRIO_PROCESS, target_u32, 19) };
+    report("SETPRIORITY_OTHER", prio_other.into());
+
+    // SAFETY: setpriority takes only integer arguments and accesses no user memory.
+    let prio_user = unsafe { libc::setpriority(libc::PRIO_USER, 0, -20) };
+    report("SETPRIORITY_USER", prio_user.into());
+
+    // SAFETY: ioprio_set takes only integer arguments and accesses no user memory.
+    let ioprio_other = unsafe {
+        libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_PROCESS,
+            target,
+            IOPRIO_CLASS_IDLE,
+        )
+    };
+    report("IOPRIO_SET_OTHER", ioprio_other);
+
+    // SAFETY: ioprio_set takes only integer arguments and accesses no user memory.
+    let ioprio_user = unsafe {
+        libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_USER,
+            0,
+            IOPRIO_CLASS_INVALID,
+        )
+    };
+    report("IOPRIO_SET_USER", ioprio_user);
+
+    // SAFETY: `libc::cpu_set_t` is a C bitset struct for which all-zero bytes are valid.
+    let mut cpu_set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpu_set` is live and writable for the whole call.
+    let got_affinity =
+        unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut cpu_set) };
+    assert_eq!(got_affinity, 0, "sched_getaffinity(0) must succeed");
+
+    // SAFETY: `cpu_set` is an initialized, live `cpu_set_t` for the whole call.
+    let affinity_other = unsafe {
+        libc::sched_setaffinity(target, size_of::<libc::cpu_set_t>(), &raw const cpu_set)
+    };
+    report("SCHED_SETAFFINITY_OTHER", affinity_other.into());
+
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: `param` is a live `sched_param` struct for the whole call.
+    let scheduler_other =
+        unsafe { libc::sched_setscheduler(target, libc::SCHED_OTHER, &raw const param) };
+    report("SCHED_SETSCHEDULER_OTHER", scheduler_other.into());
+
+    // SAFETY: `param` is a live `sched_param` struct for the whole call.
+    let param_other = unsafe { libc::sched_setparam(target, &raw const param) };
+    report("SCHED_SETPARAM_OTHER", param_other.into());
+
+    // SAFETY: the kernel validates the null pointer and returns EFAULT if seccomp does not block
+    // the call first.
+    let setattr_other = unsafe {
+        libc::syscall(
+            libc::SYS_sched_setattr,
+            target,
+            std::ptr::null::<libc::c_void>(),
+            0u32,
+        )
+    };
+    report("SCHED_SETATTR_OTHER", setattr_other);
+
+    // Self-targeted calls remain permitted.
+    // SAFETY: setpriority takes only integer arguments and accesses no user memory.
+    let prio_self = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 1) };
+    report("SETPRIORITY_SELF", prio_self.into());
+
+    // SAFETY: `cpu_set` is an initialized, live `cpu_set_t` for the whole call.
+    let affinity_self =
+        unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const cpu_set) };
+    report("SCHED_SETAFFINITY_SELF", affinity_self.into());
 }

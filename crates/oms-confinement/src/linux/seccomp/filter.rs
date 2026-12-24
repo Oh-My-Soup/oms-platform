@@ -27,6 +27,7 @@ const OFFSET_ARCH: u32 = 4;
 const OFFSET_ARG0_LO: u32 = 16;
 const OFFSET_ARG0_HI: u32 = 20;
 const OFFSET_ARG1_LO: u32 = 24;
+const OFFSET_ARG1_HI: u32 = 28;
 const OFFSET_ARG2_LO: u32 = 32;
 
 // clone(2) flags (<linux/sched.h>)
@@ -58,6 +59,10 @@ const AF_UNIX_U32: u32 = libc::AF_UNIX as u32;
 
 /// Set in `SOCK_DGRAM` and `SOCK_RAW`, but not in `SOCK_STREAM` and `SOCK_SEQPACKET`.
 const SOCK_DGRAM_BIT: u32 = 2;
+
+// setpriority(2) and ioprio_set(2) target selectors (<sys/resource.h>, <linux/ioprio.h>)
+const PRIO_PROCESS: u32 = libc::PRIO_PROCESS;
+const IOPRIO_WHO_PROCESS: u32 = 1;
 
 // open(2) flags
 const O_WRONLY: u32 = libc::O_WRONLY as u32;
@@ -324,14 +329,59 @@ impl PreparedSeccomp {
             );
             builder.bind(Label::SkipPrctl);
 
-            // 10. Allow prlimit64(pid, ...) only with pid 0, the calling process. glibc uses that
-            //     form for getrlimit and setrlimit. Any other pid could change the limits of
+            // 10. Allow prlimit64 and scheduling/priority setters only on the calling process or
+            //     thread (`pid == 0`, `PRIO_PROCESS`/`IOPRIO_WHO_PROCESS` with `who == 0`). Any
+            //     other target could change limits, scheduling, CPU affinity or priorities of
             //     another process of the same user.
+            for &nr in arch::SELF_PID_ARG0 {
+                builder.jeq(
+                    nr,
+                    JumpTarget::Label(Label::CheckArg0Zero),
+                    JumpTarget::Next,
+                );
+            }
             builder.jeq(
-                arch::SYS_PRLIMIT64,
+                arch::SYS_SETPRIORITY,
+                JumpTarget::Label(Label::CheckSetpriority),
                 JumpTarget::Next,
-                JumpTarget::Label(Label::SkipPrlimit),
             );
+            builder.jeq(
+                arch::SYS_IOPRIO_SET,
+                JumpTarget::Label(Label::CheckIoprioSet),
+                JumpTarget::Label(Label::Allow),
+            );
+
+            builder.bind(Label::CheckSetpriority);
+            builder.ld_abs(OFFSET_ARG0_HI);
+            builder.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
+            builder.ld_abs(OFFSET_ARG0_LO);
+            builder.jeq(
+                PRIO_PROCESS,
+                JumpTarget::Label(Label::CheckArg1Zero),
+                JumpTarget::Label(Label::Eperm),
+            );
+
+            builder.bind(Label::CheckIoprioSet);
+            builder.ld_abs(OFFSET_ARG0_HI);
+            builder.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
+            builder.ld_abs(OFFSET_ARG0_LO);
+            builder.jeq(
+                IOPRIO_WHO_PROCESS,
+                JumpTarget::Next,
+                JumpTarget::Label(Label::Eperm),
+            );
+
+            builder.bind(Label::CheckArg1Zero);
+            builder.ld_abs(OFFSET_ARG1_HI);
+            builder.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
+            builder.ld_abs(OFFSET_ARG1_LO);
+            builder.jeq(
+                0,
+                JumpTarget::Label(Label::Allow),
+                JumpTarget::Label(Label::Eperm),
+            );
+
+            builder.bind(Label::CheckArg0Zero);
             builder.ld_abs(OFFSET_ARG0_HI);
             builder.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
             builder.ld_abs(OFFSET_ARG0_LO);
@@ -340,7 +390,6 @@ impl PreparedSeccomp {
                 JumpTarget::Label(Label::Allow),
                 JumpTarget::Label(Label::Eperm),
             );
-            builder.bind(Label::SkipPrlimit);
 
             // Terminal outcomes.
             builder.bind(Label::Allow);
