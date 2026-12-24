@@ -20,6 +20,32 @@ const PUBLIC_FILE_MODE: u32 = 0o644;
 const WRITABLE_BY_GROUP: u32 = 0o020;
 const WRITABLE_BY_OTHERS: u32 = 0o002;
 
+/// Linux `fchmodat2(2)` syscall number (`__NR_fchmodat2`), or `None` on architectures whose
+/// number is not listed here (which fall back cleanly as if the kernel returned `ENOSYS`).
+///
+/// Defined locally instead of referencing `libc::SYS_fchmodat2` because `libc` <= 0.2.191 omits
+/// `SYS_fchmodat2` on `aarch64-unknown-linux-gnu` and several other Linux targets.
+#[cfg(target_os = "linux")]
+const SYS_FCHMODAT2: Option<libc::c_long> =
+    fchmodat2_syscall_number(std::env::consts::ARCH, usize::BITS);
+
+#[cfg(target_os = "linux")]
+const fn fchmodat2_syscall_number(arch: &str, pointer_bits: u32) -> Option<libc::c_long> {
+    const UNIFIED_NR: libc::c_long = 452;
+    const X32_SYSCALL_BIT: libc::c_long = 0x4000_0000;
+
+    match (arch.as_bytes(), pointer_bits) {
+        (b"x86_64", 64)
+        | (
+            b"aarch64" | b"arm" | b"loongarch64" | b"m68k" | b"powerpc" | b"powerpc64" | b"riscv32"
+            | b"riscv64" | b"s390x" | b"sparc" | b"sparc64" | b"x86",
+            _,
+        ) => Some(UNIFIED_NR),
+        (b"x86_64", 32) => X32_SYSCALL_BIT.checked_add(UNIFIED_NR),
+        _ => None,
+    }
+}
+
 pub(super) fn create_dir(dir: &Path) -> io::Result<()> {
     DirBuilder::new().mode(DIRECTORY_MODE).create(dir)
 }
@@ -113,13 +139,16 @@ fn restrict_existing_dir(path: &Path, user: u32) -> io::Result<()> {
     unsafe_code,
     reason = "calls fchmodat2(2) with AT_SYMLINK_NOFOLLOW to avoid opening a file descriptor"
 )]
-fn restrict_existing_file(path: &Path) -> io::Result<()> {
+fn fchmodat2_nofollow(path: &Path) -> io::Result<()> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "the path contains a null byte"))?;
+    let Some(syscall_number) = SYS_FCHMODAT2 else {
+        return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+    };
     // SAFETY: `c_path` is a live NUL-terminated path for the whole call.
     let ret = unsafe {
         libc::syscall(
-            libc::SYS_fchmodat2,
+            syscall_number,
             libc::AT_FDCWD,
             c_path.as_ptr(),
             FILE_MODE_T,
@@ -127,19 +156,28 @@ fn restrict_existing_file(path: &Path) -> io::Result<()> {
         )
     };
     if ret == 0 {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        // Linux `fchmodat2(..., AT_SYMLINK_NOFOLLOW)` rejects symlinks with EOPNOTSUPP.
-        Some(libc::EOPNOTSUPP)
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) =>
-        {
-            Err(symlink_refused(path))
-        }
-        // Kernels older than Linux 6.6 lack `fchmodat2(2)`.
-        Some(libc::ENOSYS) => fs::set_permissions(path, Permissions::from_mode(FILE_MODE)),
-        _ => Err(error),
+}
+
+#[cfg(target_os = "linux")]
+fn restrict_existing_file(path: &Path) -> io::Result<()> {
+    match fchmodat2_nofollow(path) {
+        Ok(()) => Ok(()),
+        Err(error) => match error.raw_os_error() {
+            // Linux `fchmodat2(..., AT_SYMLINK_NOFOLLOW)` rejects symlinks with EOPNOTSUPP.
+            Some(libc::EOPNOTSUPP)
+                if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) =>
+            {
+                Err(symlink_refused(path))
+            }
+            // Kernels older than Linux 6.6 (or Linux architectures without a local syscall
+            // number) lack `fchmodat2(2)`.
+            Some(libc::ENOSYS) => fs::set_permissions(path, Permissions::from_mode(FILE_MODE)),
+            _ => Err(error),
+        },
     }
 }
 
@@ -416,23 +454,31 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[expect(
-        unsafe_code,
-        reason = "probes whether the running Linux kernel supports fchmodat2(2)"
-    )]
     fn kernel_supports_fchmodat2(missing_path: &Path) -> bool {
-        let c_path = CString::new(missing_path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `c_path` is a live NUL-terminated path for the whole call.
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_fchmodat2,
-                libc::AT_FDCWD,
-                c_path.as_ptr(),
-                FILE_MODE_T,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        ret == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+        !matches!(
+            fchmodat2_nofollow(missing_path),
+            Err(error) if error.raw_os_error() == Some(libc::ENOSYS)
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fchmodat2_syscall_number_matches_supported_linux_architectures_and_falls_back_otherwise() {
+        assert_eq!(fchmodat2_syscall_number("x86_64", 64), Some(452));
+        assert_eq!(fchmodat2_syscall_number("aarch64", 64), Some(452));
+        assert_eq!(fchmodat2_syscall_number("aarch64", 32), Some(452));
+        assert_eq!(fchmodat2_syscall_number("riscv64", 64), Some(452));
+        assert_eq!(fchmodat2_syscall_number("x86_64", 32), Some(0x4000_01c4));
+        assert_eq!(fchmodat2_syscall_number("mips64", 64), None);
+        assert_eq!(fchmodat2_syscall_number("unknown-arch", 64), None);
+
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(SYS_FCHMODAT2, Some(452));
+        #[cfg(all(
+            any(target_env = "gnu", target_env = "musl"),
+            any(target_arch = "x86_64", target_arch = "x86")
+        ))]
+        assert_eq!(SYS_FCHMODAT2, Some(libc::SYS_fchmodat2));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
