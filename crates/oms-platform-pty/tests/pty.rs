@@ -1,0 +1,249 @@
+//! Behavior-named integration tests for `oms-platform-pty`.
+
+use std::io::{ErrorKind, Read, Write};
+
+use oms_platform_pty::{
+    DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, MAX_PTY_DIMENSION, MIN_PTY_DIMENSION, PtyError, PtySize,
+    open_pty,
+};
+
+#[test]
+fn pty_size_rejects_zero_and_oversized_dimensions() {
+    assert_eq!(
+        PtySize::default(),
+        PtySize {
+            cols: DEFAULT_PTY_COLS,
+            rows: DEFAULT_PTY_ROWS,
+        }
+    );
+    assert_eq!(
+        PtySize::clamped(0, u16::MAX),
+        PtySize {
+            cols: MIN_PTY_DIMENSION,
+            rows: MAX_PTY_DIMENSION,
+        }
+    );
+
+    for invalid in [
+        PtySize { cols: 0, rows: 24 },
+        PtySize { cols: 80, rows: 0 },
+        PtySize { cols: 0, rows: 0 },
+        PtySize {
+            cols: MAX_PTY_DIMENSION.saturating_add(1),
+            rows: 24,
+        },
+        PtySize {
+            cols: 80,
+            rows: MAX_PTY_DIMENSION.saturating_add(1),
+        },
+    ] {
+        assert!(
+            matches!(
+                PtySize::new(invalid.cols, invalid.rows),
+                Err(PtyError::InvalidSize { .. })
+            ),
+            "expected InvalidSize for {invalid:?}"
+        );
+        assert!(
+            matches!(open_pty(invalid), Err(PtyError::InvalidSize { .. })),
+            "expected open_pty to fail closed for {invalid:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_master_and_slave_exchange_bytes_bidirectionally() {
+    let pair = open_pty(PtySize::new(80, 24).unwrap()).unwrap();
+    let (mut master, mut slave) = pair.into_parts();
+
+    // Slave -> Master
+    slave.write_all(b"from-slave\n").unwrap();
+    let mut from_slave = [0_u8; 64];
+    let read_master = master.read(&mut from_slave).unwrap();
+    let master_text = String::from_utf8_lossy(&from_slave[..read_master]);
+    assert!(
+        master_text.contains("from-slave"),
+        "expected slave output on master, got {master_text:?}"
+    );
+
+    // Master -> Slave (canonical mode delivers line on '\n')
+    let mut writer = master.try_clone_writer().unwrap();
+    writer.write_all(b"from-master\n").unwrap();
+    writer.flush().unwrap();
+
+    let mut from_master = [0_u8; 64];
+    let read_slave = slave.read(&mut from_master).unwrap();
+    let slave_text = String::from_utf8_lossy(&from_master[..read_slave]);
+    assert!(
+        slave_text.contains("from-master"),
+        "expected master input on slave, got {slave_text:?}"
+    );
+}
+
+#[test]
+fn pty_resize_updates_reported_dimensions() {
+    let initial = PtySize::new(80, 24).unwrap();
+    let pair = open_pty(initial).unwrap();
+    assert_eq!(pair.master.size().unwrap(), initial);
+
+    let resized = PtySize::new(132, 43).unwrap();
+    pair.master.resize(resized).unwrap();
+    assert_eq!(pair.master.size().unwrap(), resized);
+
+    let invalid = PtySize { cols: 0, rows: 10 };
+    assert!(matches!(
+        pair.master.resize(invalid),
+        Err(PtyError::InvalidSize { cols: 0, rows: 10 })
+    ));
+    assert_eq!(pair.master.size().unwrap(), resized);
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_nonblocking_mode_returns_would_block_when_idle() {
+    let mut pair = open_pty(PtySize::default()).unwrap();
+    assert!(!pair.master.is_nonblocking().unwrap());
+
+    pair.master.set_nonblocking(true).unwrap();
+    assert!(pair.master.is_nonblocking().unwrap());
+
+    let mut buf = [0_u8; 16];
+    let err = pair.master.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+
+    pair.master.set_nonblocking(false).unwrap();
+    assert!(!pair.master.is_nonblocking().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_spawns_shell_attached_to_slave_and_reports_size() {
+    use std::process::Command;
+
+    let size = PtySize::new(96, 31).unwrap();
+    let pair = open_pty(size).unwrap();
+    let (mut master, slave) = pair.into_parts();
+
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "printf 'hello '; stty size"]);
+
+    let mut child = slave.spawn_command(&mut command).unwrap();
+    let mut output = String::new();
+    master.read_to_string(&mut output).unwrap();
+
+    let status = child.wait().unwrap();
+    assert!(status.success(), "unexpected status: {status:?}");
+    assert!(
+        output.contains("hello") && output.contains("31 96"),
+        "expected 'hello' and '31 96' from stty size, got {output:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_child_receives_input_written_to_master() {
+    use std::process::Command;
+
+    let pair = open_pty(PtySize::default()).unwrap();
+    let (master, slave) = pair.into_parts();
+
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "IFS= read -r line; printf 'echo:%s\\n' \"$line\""]);
+
+    let mut child = slave.spawn_command(&mut command).unwrap();
+    let mut reader = master.try_clone_reader().unwrap();
+    let mut writer = master.try_clone_writer().unwrap();
+
+    writer.write_all(b"wave0-pty-ok\n").unwrap();
+    writer.flush().unwrap();
+
+    let mut output = String::new();
+    reader.read_to_string(&mut output).unwrap();
+    let status = child.wait().unwrap();
+
+    assert!(status.success(), "unexpected status: {status:?}");
+    assert!(
+        output.contains("echo:wave0-pty-ok"),
+        "expected child reply in output, got {output:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_master_observes_clean_eof_when_slave_is_dropped() {
+    let pair = open_pty(PtySize::default()).unwrap();
+    let (mut master, mut slave) = pair.into_parts();
+
+    slave.write_all(b"final-bytes").unwrap();
+    drop(slave);
+
+    let mut collected = Vec::new();
+    master.read_to_end(&mut collected).unwrap();
+    let text = String::from_utf8_lossy(&collected);
+    assert!(
+        text.contains("final-bytes"),
+        "expected buffered slave bytes before EOF, got {text:?}"
+    );
+
+    let mut extra = [0_u8; 8];
+    assert_eq!(master.read(&mut extra).unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_slave_into_stdio_triplet_attaches_std_command() {
+    use std::process::Command;
+
+    let pair = open_pty(PtySize::default()).unwrap();
+    let (mut master, slave) = pair.into_parts();
+    let (stdin, stdout, stderr) = slave.into_stdio_triplet().unwrap();
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "printf 'triplet-ok'"])
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+
+    let mut output = String::new();
+    master.read_to_string(&mut output).unwrap();
+    let status = child.wait().unwrap();
+
+    assert!(status.success());
+    assert!(
+        output.contains("triplet-ok"),
+        "expected output from attached command, got {output:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_descriptors_do_not_leak_across_unrelated_child_exec() {
+    use std::process::{Command, Stdio};
+
+    let pair = open_pty(PtySize::default()).unwrap();
+    let (mut master, slave) = pair.into_parts();
+
+    // Spawn an unrelated child that stays alive briefly; because master/slave are `O_CLOEXEC`,
+    // this child must NOT inherit the slave descriptor.
+    let mut unrelated = Command::new("/bin/sh")
+        .args(["-c", "sleep 2"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Dropping the parent's slave must produce immediate EOF on `master` even while `unrelated`
+    // is still running.
+    drop(slave);
+    let mut buf = [0_u8; 8];
+    let read = master.read(&mut buf).unwrap();
+    assert_eq!(read, 0, "unrelated child inherited PTY slave fd");
+
+    unrelated.kill().unwrap();
+    let status = unrelated.wait().unwrap();
+    assert!(!status.success());
+}
