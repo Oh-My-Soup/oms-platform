@@ -2,6 +2,7 @@
 //!
 //! - [`home_dir`], [`config_home`], [`data_home`] and [`user_name`] say who and where the user is.
 //! - [`private`] creates files and directories that only the user can access.
+//! - [`vault`] stores 256-bit master keys in OS keychains or hardened private files.
 //! - [`Termination`] waits for the event that ends the program.
 //! - [`canonicalize`], [`shell_path`], [`rename`] and [`sync_directory`] hide differences between
 //!   the file systems.
@@ -16,6 +17,7 @@ pub mod private;
 mod termination;
 #[cfg(unix)]
 pub mod unix;
+pub mod vault;
 #[cfg(windows)]
 pub mod windows;
 

@@ -20,7 +20,11 @@ use windows_sys::Win32::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
             SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
         },
-        CopySid, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, GetTokenInformation,
+        CopySid,
+        Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+        DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, GetTokenInformation,
         OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
@@ -350,6 +354,122 @@ pub fn to_wide(text: &OsStr) -> io::Result<Vec<u16>> {
 /// Converts the error that some functions return directly instead of through `GetLastError`.
 pub(crate) fn error_from(status: u32) -> io::Error {
     io::Error::from_raw_os_error(status.cast_signed())
+}
+
+/// RAII owner of a `CRYPT_INTEGER_BLOB` allocated by Windows DPAPI (`LocalAlloc`).
+struct LocalCryptoBlob {
+    blob: CRYPT_INTEGER_BLOB,
+    zeroize_on_drop: bool,
+}
+
+impl LocalCryptoBlob {
+    fn as_slice(&self) -> io::Result<&[u8]> {
+        let len = usize::try_from(self.blob.cbData).map_err(io::Error::other)?;
+        if len == 0 {
+            return Ok(&[]);
+        }
+        if self.blob.pbData.is_null() {
+            return Err(io::Error::other(
+                "DPAPI returned null buffer with non-zero length",
+            ));
+        }
+        // SAFETY: `pbData` is a non-null `LocalAlloc` buffer of `cbData` initialized bytes owned
+        // exclusively by `self` until `Drop`.
+        Ok(unsafe { std::slice::from_raw_parts(self.blob.pbData, len) })
+    }
+}
+
+impl Drop for LocalCryptoBlob {
+    fn drop(&mut self) {
+        if !self.blob.pbData.is_null() {
+            if self.zeroize_on_drop
+                && let Ok(len) = usize::try_from(self.blob.cbData)
+                && len > 0
+            {
+                // SAFETY: `pbData` is exclusively owned writable memory of `len` bytes.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(self.blob.pbData, len) };
+                zeroize::Zeroize::zeroize(bytes);
+            }
+            // SAFETY: `pbData` was allocated by Windows DPAPI via `LocalAlloc` and is freed once.
+            unsafe { LocalFree(self.blob.pbData.cast()) };
+        }
+    }
+}
+
+/// Encrypts `plaintext` with Windows DPAPI bound to the current user and `entropy`.
+pub(crate) fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> io::Result<Vec<u8>> {
+    let data_in = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(plaintext.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "DPAPI plaintext exceeds u32")
+        })?,
+        pbData: plaintext.as_ptr().cast_mut(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(entropy.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "DPAPI entropy exceeds u32")
+        })?,
+        pbData: entropy.as_ptr().cast_mut(),
+    };
+    let mut data_out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `data_in` and `entropy_blob` reference live byte slices that `CryptProtectData` only
+    // reads; `data_out` is a writable out-parameter populated via `LocalAlloc` on success.
+    let ok = unsafe {
+        CryptProtectData(
+            &raw const data_in,
+            ptr::null(),
+            &raw const entropy_blob,
+            ptr::null(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &raw mut data_out,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = LocalCryptoBlob {
+        blob: data_out,
+        zeroize_on_drop: false,
+    };
+    Ok(guard.as_slice()?.to_vec())
+}
+
+/// Decrypts a Windows DPAPI `ciphertext` blob bound to the current user and `entropy`.
+pub(crate) fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> io::Result<Vec<u8>> {
+    let data_in = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(ciphertext.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "DPAPI ciphertext exceeds u32")
+        })?,
+        pbData: ciphertext.as_ptr().cast_mut(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(entropy.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "DPAPI entropy exceeds u32")
+        })?,
+        pbData: entropy.as_ptr().cast_mut(),
+    };
+    let mut data_out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `data_in` and `entropy_blob` reference live byte slices that `CryptUnprotectData`
+    // only reads; `data_out` is a writable out-parameter populated via `LocalAlloc` on success.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &raw const data_in,
+            ptr::null_mut(),
+            &raw const entropy_blob,
+            ptr::null(),
+            ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &raw mut data_out,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = LocalCryptoBlob {
+        blob: data_out,
+        zeroize_on_drop: true,
+    };
+    Ok(guard.as_slice()?.to_vec())
 }
 
 #[cfg(test)]
