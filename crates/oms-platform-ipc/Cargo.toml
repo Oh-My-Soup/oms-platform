@@ -11,6 +11,9 @@ authors.workspace = true
 oms-platform-user.workspace = true
 tokio = { version = "1", features = ["net"] }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 sha2 = "0.10"
 tokio = { version = "1", features = ["time"] }
