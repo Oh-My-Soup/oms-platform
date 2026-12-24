@@ -1,10 +1,19 @@
 //! OS keychain master-key store with explicit fail-closed or documented fallback policy.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::OsStr,
+    fs,
+    io::Read as _,
+    os::unix::fs::FileTypeExt as _,
+    thread,
+    time::{Duration, Instant},
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use zeroize::Zeroize;
@@ -225,6 +234,69 @@ fn require_fallback_dir(fallback_dir: Option<PathBuf>) -> Result<PathBuf, VaultE
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn has_non_whitespace(bytes: &[u8]) -> bool {
+    bytes.iter().any(|byte| !byte.is_ascii_whitespace())
+}
+
+/// Writes `secret` to `child`'s stdin, zeroizes `secret`, and ALWAYS reaps `child` so failed
+/// writes (such as `EPIPE`) never leak a zombie child process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn write_secret_and_reap(
+    mut child: Child,
+    secret: &mut String,
+    backend: &'static str,
+    write_context: &'static str,
+    wait_context: &'static str,
+) -> Result<Output, VaultError> {
+    let write_result = match child.stdin.take() {
+        Some(mut stdin) => {
+            let result = stdin.write_all(secret.as_bytes());
+            // Explicitly drop stdin so the child observes EOF before wait.
+            drop(stdin);
+            result.map_err(|source| VaultError::Io {
+                context: write_context,
+                source,
+            })
+        }
+        None => Err(VaultError::KeychainBackend {
+            backend,
+            reason: "stdin pipe was unavailable".to_owned(),
+        }),
+    };
+    secret.zeroize();
+
+    if let Err(write_error) = write_result {
+        let is_broken_pipe = matches!(
+            &write_error,
+            VaultError::Io { source, .. } if source.kind() == ErrorKind::BrokenPipe
+        );
+        if !is_broken_pipe {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort termination before reaping child after stdin write error"
+            )]
+            let _ = child.kill();
+        }
+        if let Ok(mut output) = child.wait_with_output() {
+            output.stdout.zeroize();
+            output.stderr.zeroize();
+            if !output.status.success() {
+                return Err(VaultError::KeychainBackend {
+                    backend,
+                    reason: format!("store exited with status {}", output.status),
+                });
+            }
+        }
+        return Err(write_error);
+    }
+
+    child.wait_with_output().map_err(|source| VaultError::Io {
+        context: wait_context,
+        source,
+    })
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 struct LinuxSecretToolBackend {
@@ -233,16 +305,104 @@ struct LinuxSecretToolBackend {
 
 #[cfg(target_os = "linux")]
 impl LinuxSecretToolBackend {
+    const MAX_PROBE_STDERR_BYTES: u64 = 4_096;
+    const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    /// Bounded wait for the live `org.freedesktop.secrets` probe before treating it as
+    /// unavailable (`CS-37`).
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
     fn probe() -> Result<Self, VaultError> {
         let executable = find_secret_tool().ok_or_else(|| VaultError::KeychainUnavailable {
-            reason: "`secret-tool` executable was not found in PATH".to_owned(),
+            reason: "executable `secret-tool` binary was not found in PATH".to_owned(),
         })?;
         if !has_session_dbus() {
             return Err(VaultError::KeychainUnavailable {
                 reason: "no active user D-Bus session bus for Secret Service".to_owned(),
             });
         }
-        Ok(Self { executable })
+        Self::probe_executable(executable, Self::PROBE_TIMEOUT)
+    }
+
+    fn probe_executable(executable: PathBuf, timeout: Duration) -> Result<Self, VaultError> {
+        if !crate::unix::is_executable_file(&executable) {
+            return Err(VaultError::KeychainUnavailable {
+                reason: "`secret-tool` candidate is not an executable regular file".to_owned(),
+            });
+        }
+
+        let mut child = Command::new(&executable)
+            .args(["lookup", "--", "oms-vault-probe", "health-check"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|source| VaultError::KeychainUnavailable {
+                reason: format!("failed to spawn secret-tool probe: {source}"),
+            })?;
+
+        let deadline = Instant::now().checked_add(timeout);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if deadline.is_none_or(|limit| Instant::now() >= limit) {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort cleanup of timed-out probe process"
+                        )]
+                        let _ = child.kill();
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort reap of timed-out probe process"
+                        )]
+                        let _ = child.wait();
+                        return Err(VaultError::KeychainUnavailable {
+                            reason: "timed out waiting for org.freedesktop.secrets via secret-tool"
+                                .to_owned(),
+                        });
+                    }
+                    thread::sleep(Self::PROBE_POLL_INTERVAL);
+                }
+                Err(source) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup after try_wait error"
+                    )]
+                    let _ = child.kill();
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort reap after try_wait error"
+                    )]
+                    let _ = child.wait();
+                    return Err(VaultError::KeychainUnavailable {
+                        reason: format!("secret-tool probe failed while waiting: {source}"),
+                    });
+                }
+            }
+        };
+
+        let mut stderr = Vec::new();
+        if let Some(err_pipe) = child.stderr.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort bounded stderr inspection after child exited"
+            )]
+            let _ = err_pipe
+                .take(Self::MAX_PROBE_STDERR_BYTES)
+                .read_to_end(&mut stderr);
+        }
+
+        // `secret-tool lookup` exits 0 if found, or exits 1 with empty stderr if the service is
+        // live and the entry simply does not exist. Any stderr output (e.g. ServiceUnknown) or
+        // other exit code indicates no working `org.freedesktop.secrets` service.
+        if status.success() || (status.code() == Some(1) && !has_non_whitespace(&stderr)) {
+            return Ok(Self { executable });
+        }
+        Err(VaultError::KeychainUnavailable {
+            reason: format!(
+                "org.freedesktop.secrets is unavailable (secret-tool probe exited with status {status})"
+            ),
+        })
     }
 
     fn load_key(&self, service: &str, account: &str) -> Result<Option<MasterKeyBytes>, VaultError> {
@@ -250,7 +410,14 @@ impl LinuxSecretToolBackend {
         validate_identifier("account", account)?;
 
         let mut output = Command::new(&self.executable)
-            .args(["lookup", "oms-service", service, "oms-account", account])
+            .args([
+                "lookup",
+                "--",
+                "oms-service",
+                service,
+                "oms-account",
+                account,
+            ])
             .stdin(Stdio::null())
             .output()
             .map_err(|source| VaultError::Io {
@@ -265,12 +432,15 @@ impl LinuxSecretToolBackend {
                 })
                 .and_then(decode_key_hex);
             output.stdout.zeroize();
+            output.stderr.zeroize();
             return decoded.map(Some);
         }
 
+        let has_stderr = has_non_whitespace(&output.stderr);
         output.stdout.zeroize();
+        output.stderr.zeroize();
         // `secret-tool lookup` exits with code 1 and empty stderr when the entry does not exist.
-        if output.status.code() == Some(1) && output.stderr.is_empty() {
+        if output.status.code() == Some(1) && !has_stderr {
             return Ok(None);
         }
         Err(VaultError::KeychainBackend {
@@ -289,11 +459,12 @@ impl LinuxSecretToolBackend {
         validate_identifier("account", account)?;
 
         let label = format!("OMS Master Key ({service}/{account})");
-        let mut child = Command::new(&self.executable)
+        let child = Command::new(&self.executable)
             .args([
                 "store",
                 "--label",
                 &label,
+                "--",
                 "oms-service",
                 service,
                 "oms-account",
@@ -309,29 +480,15 @@ impl LinuxSecretToolBackend {
             })?;
 
         let mut hex = encode_key_hex(key);
-        let write_result = child.stdin.take().map_or_else(
-            || {
-                Err(VaultError::KeychainBackend {
-                    backend: "secret-tool",
-                    reason: "stdin pipe was unavailable".to_owned(),
-                })
-            },
-            |mut stdin| {
-                stdin
-                    .write_all(hex.as_bytes())
-                    .map_err(|source| VaultError::Io {
-                        context: "write secret-tool stdin",
-                        source,
-                    })
-            },
-        );
-        hex.zeroize();
-        write_result?;
-
-        let output = child.wait_with_output().map_err(|source| VaultError::Io {
-            context: "wait secret-tool store",
-            source,
-        })?;
+        let mut output = write_secret_and_reap(
+            child,
+            &mut hex,
+            "secret-tool",
+            "write secret-tool stdin",
+            "wait secret-tool store",
+        )?;
+        output.stdout.zeroize();
+        output.stderr.zeroize();
         if !output.status.success() {
             return Err(VaultError::KeychainBackend {
                 backend: "secret-tool",
@@ -350,7 +507,14 @@ impl LinuxSecretToolBackend {
             return Ok(false);
         }
         let status = Command::new(&self.executable)
-            .args(["clear", "oms-service", service, "oms-account", account])
+            .args([
+                "clear",
+                "--",
+                "oms-service",
+                service,
+                "oms-account",
+                account,
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -372,12 +536,17 @@ impl LinuxSecretToolBackend {
 #[cfg(target_os = "linux")]
 fn find_secret_tool() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    find_secret_tool_in_paths(&path_var)
+}
+
+#[cfg(target_os = "linux")]
+fn find_secret_tool_in_paths(path_var: &OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
         if !dir.is_absolute() {
             continue;
         }
         let candidate = dir.join("secret-tool");
-        if candidate.is_file() {
+        if crate::unix::is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -389,26 +558,41 @@ fn has_session_dbus() -> bool {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|addr| !addr.is_empty()) {
         return true;
     }
+    if std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|dir| is_unix_socket(&PathBuf::from(dir).join("bus")))
+    {
+        return true;
+    }
     let uid = crate::unix::effective_user_id();
-    PathBuf::from(format!("/run/user/{uid}/bus")).exists()
+    is_unix_socket(&PathBuf::from(format!("/run/user/{uid}/bus")))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+fn is_unix_socket(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 #[derive(Debug, Clone)]
 struct MacOsSecurityBackend {
     executable: PathBuf,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 impl MacOsSecurityBackend {
     const ERR_SEC_ITEM_NOT_FOUND: i32 = 44;
+    #[cfg(target_os = "macos")]
     const SECURITY_PATH: &str = "/usr/bin/security";
 
+    #[cfg(target_os = "macos")]
     fn probe() -> Result<Self, VaultError> {
-        let executable = PathBuf::from(Self::SECURITY_PATH);
-        if !executable.is_file() {
+        Self::probe_executable(PathBuf::from(Self::SECURITY_PATH))
+    }
+
+    fn probe_executable(executable: PathBuf) -> Result<Self, VaultError> {
+        if !crate::unix::is_executable_file(&executable) {
             return Err(VaultError::KeychainUnavailable {
-                reason: "`/usr/bin/security` was not found".to_owned(),
+                reason: "`/usr/bin/security` executable was not found".to_owned(),
             });
         }
         let status = Command::new(&executable)
@@ -449,10 +633,12 @@ impl MacOsSecurityBackend {
                 })
                 .and_then(decode_key_hex);
             output.stdout.zeroize();
+            output.stderr.zeroize();
             return decoded.map(Some);
         }
 
         output.stdout.zeroize();
+        output.stderr.zeroize();
         if output.status.code() == Some(Self::ERR_SEC_ITEM_NOT_FOUND) {
             return Ok(None);
         }
@@ -472,7 +658,7 @@ impl MacOsSecurityBackend {
         validate_identifier("account", account)?;
 
         // Use interactive `-i` mode so the hex secret is transmitted over stdin instead of `argv`.
-        let mut child = Command::new(&self.executable)
+        let child = Command::new(&self.executable)
             .arg("-i")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -487,36 +673,46 @@ impl MacOsSecurityBackend {
         let mut script = format!("add-generic-password -U -s {service} -a {account} -w {hex}\n");
         hex.zeroize();
 
-        let write_result = child.stdin.take().map_or_else(
-            || {
-                Err(VaultError::KeychainBackend {
-                    backend: "security",
-                    reason: "stdin pipe was unavailable".to_owned(),
-                })
-            },
-            |mut stdin| {
-                stdin
-                    .write_all(script.as_bytes())
-                    .map_err(|source| VaultError::Io {
-                        context: "write security -i stdin",
-                        source,
-                    })
-            },
-        );
-        script.zeroize();
-        write_result?;
+        let mut output = write_secret_and_reap(
+            child,
+            &mut script,
+            "security",
+            "write security -i stdin",
+            "wait security -i",
+        )?;
+        // In `-i` interactive mode, `/usr/bin/security` exits 0 on EOF even when
+        // `add-generic-password` fails (e.g. locked keychain / `errSecInteractionNotAllowed`) and
+        // reports errors only on stderr. Fail closed on any non-empty stderr AND verify
+        // persistence by reading back the stored key. Never embed raw stderr in the error message
+        // in case `security -i` echoed the command line containing the hex secret.
+        let has_stderr = has_non_whitespace(&output.stderr);
+        output.stdout.zeroize();
+        output.stderr.zeroize();
 
-        let output = child.wait_with_output().map_err(|source| VaultError::Io {
-            context: "wait security -i",
-            source,
-        })?;
         if !output.status.success() {
             return Err(VaultError::KeychainBackend {
                 backend: "security",
                 reason: format!("add-generic-password exited with status {}", output.status),
             });
         }
-        Ok(())
+        if has_stderr {
+            return Err(VaultError::KeychainBackend {
+                backend: "security",
+                reason: "add-generic-password reported an error on stderr".to_owned(),
+            });
+        }
+
+        match self.load_key(service, account)? {
+            Some(stored) if stored == *key => Ok(()),
+            Some(_) => Err(VaultError::KeychainBackend {
+                backend: "security",
+                reason: "stored master key failed read-back verification".to_owned(),
+            }),
+            None => Err(VaultError::KeychainBackend {
+                backend: "security",
+                reason: "add-generic-password did not persist master key".to_owned(),
+            }),
+        }
     }
 
     fn delete_key(&self, service: &str, account: &str) -> Result<bool, VaultError> {
@@ -618,71 +814,4 @@ impl WindowsDpapiBackend {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt as _};
-
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[test]
-    fn linux_secret_tool_backend_round_trips_secret_via_stdin_without_argv_exposure() {
-        let dir = TempDir::new().unwrap();
-        let data_file = dir.path().join("stored.hex");
-        let argv_log = dir.path().join("argv.log");
-        let script = dir.path().join("fake-secret-tool");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\n\
-                 printf '%s\\n' \"$*\" >> '{}'\n\
-                 cmd=\"$1\"\n\
-                 case \"$cmd\" in\n\
-                   store)\n\
-                     cat > '{}'\n\
-                     exit 0\n\
-                     ;;\n\
-                   lookup)\n\
-                     if [ -f '{}' ]; then\n\
-                       cat '{}'\n\
-                       exit 0\n\
-                     fi\n\
-                     exit 1\n\
-                     ;;\n\
-                   clear)\n\
-                     rm -f '{}'\n\
-                     exit 0\n\
-                     ;;\n\
-                   *)\n\
-                     exit 2\n\
-                     ;;\n\
-                 esac\n",
-                argv_log.display(),
-                data_file.display(),
-                data_file.display(),
-                data_file.display(),
-                data_file.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-
-        let backend = LinuxSecretToolBackend { executable: script };
-        assert_eq!(backend.load_key("oms.auth", "default").unwrap(), None);
-
-        let key = MasterKeyBytes::from_array([0xAB; 32]);
-        backend.store_key("oms.auth", "default", &key).unwrap();
-        assert_eq!(
-            backend.load_key("oms.auth", "default").unwrap(),
-            Some(key.clone())
-        );
-
-        // Verify the hex secret was NEVER passed in command-line arguments.
-        let logged_argv = fs::read_to_string(&argv_log).unwrap();
-        assert!(!logged_argv.contains("abababab"));
-
-        assert!(backend.delete_key("oms.auth", "default").unwrap());
-        assert!(!backend.delete_key("oms.auth", "default").unwrap());
-        assert_eq!(backend.load_key("oms.auth", "default").unwrap(), None);
-    }
-}
+mod tests;

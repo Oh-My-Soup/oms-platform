@@ -3,8 +3,9 @@
 use std::fs;
 
 use oms_platform_user::vault::{
-    DefaultMasterKeyStore, MASTER_KEY_LEN, MasterKeyBytes, MasterKeyStore, OsKeychainKeyStore,
-    PrivateFileKeyStore, VaultBackendKind, VaultError, VaultPolicy,
+    DefaultMasterKeyStore, MASTER_KEY_LEN, MAX_VAULT_IDENTIFIER_LEN, MasterKeyBytes,
+    MasterKeyStore, OsKeychainKeyStore, PrivateFileKeyStore, VaultBackendKind, VaultError,
+    VaultPolicy,
 };
 use tempfile::TempDir;
 
@@ -97,6 +98,10 @@ fn private_file_key_store_rejects_traversal_and_malformed_identifiers() {
         "trail.",
         "a b",
         "bad\0id",
+        "-",
+        "-x",
+        "--label",
+        "-w",
     ] {
         assert!(
             matches!(
@@ -119,6 +124,49 @@ fn private_file_key_store_rejects_traversal_and_malformed_identifiers() {
             "expected InvalidIdentifier for account {bad:?}"
         );
     }
+
+    let overlong = "a".repeat(MAX_VAULT_IDENTIFIER_LEN + 1);
+    assert!(matches!(
+        store.load_key(&overlong, "account"),
+        Err(VaultError::InvalidIdentifier {
+            field: "service",
+            ..
+        })
+    ));
+    assert!(matches!(
+        store.load_key("service", &overlong),
+        Err(VaultError::InvalidIdentifier {
+            field: "account",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn private_file_key_store_persists_max_length_identifiers_within_name_max() {
+    let temp = TempDir::new().unwrap();
+    let store = PrivateFileKeyStore::new(temp.path().join("vault"));
+    let max_service = "s".repeat(MAX_VAULT_IDENTIFIER_LEN);
+    let max_account = "a".repeat(MAX_VAULT_IDENTIFIER_LEN);
+
+    let key_path = store.key_path(&max_service, &max_account).unwrap();
+    let file_name = key_path.file_name().unwrap().to_str().unwrap();
+    assert!(
+        file_name.len() + oms_platform_user::TEMP_FILE_PREFIX.len() + 32 <= 255,
+        "vault key filename + temp suffix exceeds NAME_MAX: len={}",
+        file_name.len()
+    );
+
+    let created = store
+        .load_or_create_key(&max_service, &max_account)
+        .unwrap();
+    assert_eq!(
+        store.load_key(&max_service, &max_account).unwrap(),
+        Some(created.clone())
+    );
+    let rotated = store.rotate_key(&max_service, &max_account).unwrap();
+    assert_ne!(rotated, created);
+    assert!(store.delete_key(&max_service, &max_account).unwrap());
 }
 
 #[cfg(unix)]

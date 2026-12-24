@@ -31,7 +31,33 @@ pub use self::{
 pub const MASTER_KEY_LEN: usize = 32;
 
 /// Maximum UTF-8 byte length of a `service` or `account` vault identifier.
-pub const MAX_VAULT_IDENTIFIER_LEN: usize = 128;
+///
+/// Bounded to `96` bytes so that `entry_file_name` (`v1-{len}-{service}-{account}.{ext}`) plus
+/// the `.tmp-<name>-<pid>-<seq>` atomic replacement wrapper always fits within the 255-byte
+/// `NAME_MAX` filesystem component limit across Linux, macOS, and Windows.
+pub const MAX_VAULT_IDENTIFIER_LEN: usize = 96;
+
+/// Standard single-component filename limit (`NAME_MAX`) across Linux, macOS, and Windows.
+const MAX_FS_COMPONENT_BYTES: usize = 255;
+
+/// Worst-case byte overhead added by `private::replace_file` (`.tmp-` + `-<u32 pid>-<u64 seq>`).
+const MAX_TEMP_WRAPPER_OVERHEAD: usize = crate::TEMP_FILE_PREFIX
+    .len()
+    .saturating_add(1)
+    .saturating_add(10)
+    .saturating_add(1)
+    .saturating_add(20);
+
+/// Fixed byte overhead of `v1-<2-digit-len>-<service>-<account>.dpapi`.
+const MAX_ENTRY_FILE_OVERHEAD: usize = 3 + 2 + 1 + 1 + 1 + 5;
+
+const _: () = assert!(
+    MAX_VAULT_IDENTIFIER_LEN
+        .saturating_mul(2)
+        .saturating_add(MAX_ENTRY_FILE_OVERHEAD)
+        .saturating_add(MAX_TEMP_WRAPPER_OVERHEAD)
+        <= MAX_FS_COMPONENT_BYTES
+);
 
 /// Fixed 32-byte master key wrapper with redacted debugging and automatic zeroization on drop.
 ///
@@ -266,7 +292,13 @@ pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<()
     if value.len() > MAX_VAULT_IDENTIFIER_LEN {
         return Err(VaultError::InvalidIdentifier {
             field,
-            reason: "identifier exceeds maximum length of 128 bytes",
+            reason: "identifier exceeds maximum length of 96 bytes",
+        });
+    }
+    if value.starts_with('-') {
+        return Err(VaultError::InvalidIdentifier {
+            field,
+            reason: "identifier must not start with '-'",
         });
     }
     if value.starts_with('.') || value.ends_with('.') || value.contains("..") {
@@ -295,10 +327,14 @@ pub(crate) fn entry_file_name(
 ) -> Result<String, VaultError> {
     validate_identifier("service", service)?;
     validate_identifier("account", account)?;
-    Ok(format!(
-        "v1-{}-{service}-{account}.{extension}",
-        service.len()
-    ))
+    let name = format!("v1-{}-{service}-{account}.{extension}", service.len());
+    if name.len().saturating_add(MAX_TEMP_WRAPPER_OVERHEAD) > MAX_FS_COMPONENT_BYTES {
+        return Err(VaultError::InvalidIdentifier {
+            field: "account",
+            reason: "combined vault filename exceeds 255-byte filesystem component limit",
+        });
+    }
+    Ok(name)
 }
 
 /// Encodes `key` into a lowercase 64-character ASCII hex string.
