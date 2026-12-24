@@ -147,8 +147,10 @@ pub fn kill_process_group(leader_pid: u32) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn is_running(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/status"))
-        .is_ok_and(|status| !status.contains("State:\tZ") && !status.contains("State:\tX"))
+    fs::read(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|bytes| session::parse_stat(&bytes))
+        .is_some_and(|stat| !stat.dead)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

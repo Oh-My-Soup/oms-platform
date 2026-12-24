@@ -144,11 +144,91 @@ async fn killing_a_session_stops_a_forking_process_group() {
         let mut fields = after.split_ascii_whitespace();
         let state = fields.next();
         let session = fields.nth(2).and_then(|val| val.parse::<u32>().ok());
+        let num_threads = fields.nth(13).and_then(|val| val.parse::<u32>().ok());
         assert!(
-            session != Some(leader) || matches!(state, Some("Z" | "X" | "x")),
+            session != Some(leader)
+                || (matches!(state, Some("Z" | "X" | "x"))
+                    && num_threads.is_some_and(|count| count <= 1)),
             "session {leader} still has live process: {stat}"
         );
     }
+}
+
+/// Read `(state, num_threads)` from `/proc/<pid>/stat`, returning `None` once the process is gone.
+#[cfg(target_os = "linux")]
+fn stat_state_and_threads(pid: u32) -> Option<(String, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit(')').next()?;
+    let mut fields = after.split_ascii_whitespace();
+    let state = fields.next()?.to_owned();
+    // Skip fields 4..=19 (16 fields) to reach field 20 (`num_threads`).
+    let num_threads = fields.nth(16)?.parse().ok()?;
+    Some((state, num_threads))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killing_a_session_stops_a_multithreaded_process_whose_main_thread_exited() {
+    let policy = ConfinementPolicy::new(PROBE, "domain-pthread-exit")
+        .with_allow_subprocess(true)
+        .with_allow_process_groups(true);
+    let mut child =
+        spawn_confined(&policy, ["pthread-exit-in-new-group"]).expect("spawn confined probe");
+    let leader = child.id().expect("leader pid");
+
+    let mut reader = BufReader::new(child.take_stdout().expect("piped stdout"));
+    let mut line = String::new();
+    tokio::time::timeout(LONG_TIMEOUT, reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for multithreaded member pid")
+        .expect("read member pid");
+    let member: u32 = line
+        .trim()
+        .rsplit(':')
+        .next()
+        .and_then(|pid| pid.parse().ok())
+        .expect("line ends with member pid");
+    assert_ne!(member, leader);
+
+    assert!(child.wait().await.expect("wait for leader").success());
+
+    // Wait until the child's main thread has finished `SYS_exit`, leaving state `Z` with a live
+    // worker thread (`num_threads >= 2`).
+    let mut observed_zombie_with_worker = false;
+    for _ in 0..500 {
+        if let Some((state, threads)) = stat_state_and_threads(member) {
+            if state == "Z" && threads >= 2 {
+                observed_zombie_with_worker = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        observed_zombie_with_worker,
+        "member {member} never entered state Z with num_threads >= 2: {:?}",
+        stat_state_and_threads(member)
+    );
+    assert_eq!(process_group_of(member), member);
+    assert!(
+        process_is_running(member),
+        "multithreaded member with live worker thread must report as running"
+    );
+
+    child.kill_tree().await.expect("kill_tree");
+    assert!(
+        stops(member).await,
+        "multithreaded member survived kill_tree: {:?}",
+        stat_state_and_threads(member)
+    );
+
+    // The worker thread held the only remaining write end of stdout; killing it closes the pipe.
+    let mut tail = String::new();
+    let bytes_read = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut tail))
+        .await
+        .expect("stdout did not close after kill_tree; worker thread still running")
+        .expect("read stdout EOF");
+    assert_eq!(bytes_read, 0);
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ pub(crate) fn run(name: &str, args: &[String]) -> bool {
         "sysv-ipc" => sysv_ipc(),
         "scheduling-priority" => scheduling_priority(args),
         "fork-in-new-group" => fork_in_new_group(),
+        "pthread-exit-in-new-group" => pthread_exit_in_new_group(),
         _ => return false,
     }
     true
@@ -322,4 +323,39 @@ fn fork_in_new_group() {
     }
 
     std::thread::sleep(std::time::Duration::from_secs(4));
+}
+
+/// Fork a child into its own process group inside this session, spawn a worker thread, and exit
+/// only the child's main thread via `SYS_exit` so `/proc/<pid>/stat` reports state `Z` with
+/// `num_threads == 2`.
+fn pthread_exit_in_new_group() {
+    use std::io::Write as _;
+
+    // SAFETY: single-threaded helper process; child runs basic syscalls and spawns a thread.
+    let member = unsafe { libc::fork() };
+    assert!(member >= 0, "fork multithreaded member");
+    if member == 0 {
+        // SAFETY: `setpgid(0, 0)` takes only integer arguments and moves this non-leader child
+        // into its own process group within the confined session.
+        if unsafe { libc::setpgid(0, 0) } != 0 {
+            // SAFETY: `_exit` terminates the child immediately without touching shared state.
+            unsafe { libc::_exit(2) };
+        }
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = ready_tx.send(());
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+        ready_rx.recv().expect("worker thread started");
+        println!("PTHREAD_EXIT:{}", process::id());
+        let _ = io::stdout().flush();
+        // SAFETY: `SYS_exit` terminates only the calling thread (like `pthread_exit`), leaving the
+        // worker thread running while the thread-group leader enters state `Z`.
+        let _ = unsafe { libc::syscall(libc::SYS_exit, 0) };
+        // SAFETY: unreachable fallback if `SYS_exit` somehow returned.
+        unsafe { libc::_exit(3) };
+    }
+    // Exit the session leader immediately so `stdout` remains open exclusively in `member` and
+    // session cleanup must terminate `member`'s surviving worker thread.
+    process::exit(0);
 }

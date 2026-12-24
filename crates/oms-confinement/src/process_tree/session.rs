@@ -21,10 +21,11 @@ const MAX_OPEN_MEMBERS: usize = 256;
 /// Maximum distinct process groups tracked for `SIGKILL` in a single pass.
 const MAX_TRACKED_GROUPS: usize = 1024;
 
-/// The fields of `/proc/<pid>/stat` that identify a process's state, group and session.
+/// The fields of `/proc/<pid>/stat` that identify whether a process still has live threads, along
+/// with its group and session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProcessStat {
-    dead: bool,
+pub(super) struct ProcessStat {
+    pub(super) dead: bool,
     pgrp: u32,
     session: u32,
 }
@@ -152,15 +153,21 @@ fn read_stat(process: RawFd) -> Option<ProcessStat> {
 
 /// Parse the content of `/proc/<pid>/stat`. The second field is the program name in parentheses,
 /// which can contain anything, so fields are counted from the last parenthesis.
-fn parse_stat(stat: &[u8]) -> Option<ProcessStat> {
+///
+/// A multithreaded process whose main thread exited via `pthread_exit` / `exit(2)` reports state
+/// `Z` while worker threads remain alive (`num_threads > 1`). Such a process is still live until
+/// `num_threads <= 1`.
+pub(super) fn parse_stat(stat: &[u8]) -> Option<ProcessStat> {
     let after_name = stat.rsplit(|byte| *byte == b')').next()?;
     let mut fields = str::from_utf8(after_name).ok()?.split_ascii_whitespace();
     let state = fields.next()?;
     let _parent = fields.next()?;
     let pgrp = fields.next()?.parse().ok()?;
     let session = fields.next()?.parse().ok()?;
+    // Field 20 (`num_threads`): fields 3..=6 were consumed above, so skip fields 7..=19.
+    let num_threads: u32 = fields.nth(13)?.parse().ok()?;
     Some(ProcessStat {
-        dead: matches!(state, "Z" | "X" | "x"),
+        dead: matches!(state, "Z" | "X" | "x") && num_threads <= 1,
         pgrp,
         session,
     })
@@ -249,7 +256,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_stat(b"77 (zombie) Z 10 20 30 0\n"),
+            parse_stat(b"77 (zombie) Z 10 20 30 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 1 0 98765\n"),
             Some(ProcessStat {
                 dead: true,
                 pgrp: 20,
@@ -257,13 +264,47 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_stat(b"77 (dead) X 10 20 30 0\n"),
+            parse_stat(b"77 (zombie) Z 10 20 30 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 0 0 98765\n"),
             Some(ProcessStat {
                 dead: true,
                 pgrp: 20,
                 session: 30,
             })
         );
+        // Main thread exited with live worker thread(s): state is `Z` but `num_threads > 1`.
+        assert_eq!(
+            parse_stat(b"77 (zombie) Z 10 20 30 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 2 0 98765\n"),
+            Some(ProcessStat {
+                dead: false,
+                pgrp: 20,
+                session: 30,
+            })
+        );
+        assert_eq!(
+            parse_stat(b"77 (dead) X 10 20 30 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 1 0 98765\n"),
+            Some(ProcessStat {
+                dead: true,
+                pgrp: 20,
+                session: 30,
+            })
+        );
+        assert_eq!(
+            parse_stat(b"77 (dead) x 10 20 30 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 1 0 98765\n"),
+            Some(ProcessStat {
+                dead: true,
+                pgrp: 20,
+                session: 30,
+            })
+        );
+        assert_eq!(
+            parse_stat(b"77 (dead) X 10 20 30 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 2 0 98765\n"),
+            Some(ProcessStat {
+                dead: false,
+                pgrp: 20,
+                session: 30,
+            })
+        );
+        assert_eq!(parse_stat(b"77 (zombie) Z 10 20 30 0\n"), None);
         assert_eq!(parse_stat(b"77 (a) S 1"), None);
         assert_eq!(parse_stat(b""), None);
     }
