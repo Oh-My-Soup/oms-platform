@@ -1,19 +1,21 @@
 //! File modes and owners.
 
 use std::{
+    ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, ErrorKind},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::Path,
 };
 
-use crate::{
-    atomic_file::{refuse_link, symlink_refused},
-    unix::effective_user_id,
-};
+use crate::{atomic_file::symlink_refused, unix::effective_user_id};
 
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
+const FILE_MODE_T: libc::mode_t = 0o600;
 const PUBLIC_FILE_MODE: u32 = 0o644;
 const WRITABLE_BY_GROUP: u32 = 0o020;
 const WRITABLE_BY_OTHERS: u32 = 0o002;
@@ -23,11 +25,20 @@ pub(super) fn create_dir(dir: &Path) -> io::Result<()> {
 }
 
 pub(super) fn trust_dir(dir: &Path) -> io::Result<()> {
-    check_owner_only(dir)?;
-    let mode = fs::symlink_metadata(dir)?.mode();
-    if mode & WRITABLE_BY_GROUP != 0 {
-        let narrowed = mode & 0o7777 & !WRITABLE_BY_GROUP;
-        fs::set_permissions(dir, Permissions::from_mode(narrowed))?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(symlink_refused(dir));
+    }
+    let user = effective_user_id();
+    check_owner_and_mode(meta.uid(), user, meta.mode())?;
+    if meta.mode() & WRITABLE_BY_GROUP != 0 {
+        let handle = open_dir_nofollow(dir)?;
+        let open_meta = handle.metadata()?;
+        check_owner_and_mode(open_meta.uid(), user, open_meta.mode())?;
+        if open_meta.mode() & WRITABLE_BY_GROUP != 0 {
+            let narrowed = open_meta.mode() & 0o7777 & !WRITABLE_BY_GROUP;
+            handle.set_permissions(Permissions::from_mode(narrowed))?;
+        }
     }
     Ok(())
 }
@@ -57,16 +68,106 @@ pub(super) fn open_or_create_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Uses the path and no file descriptor: closing a descriptor of a SQLite database would drop the
-/// locks that this process holds on it.
+/// Restricts an existing directory via an `O_NOFOLLOW` descriptor, and an existing regular file
+/// without opening a file descriptor (closing any descriptor of a SQLite database would drop the
+/// POSIX `fcntl` locks that this process holds on it).
 pub(super) fn restrict_existing(path: &Path) -> io::Result<()> {
-    refuse_link(path)?;
-    let mode = if fs::symlink_metadata(path)?.is_dir() {
-        DIRECTORY_MODE
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(symlink_refused(path));
+    }
+    let user = effective_user_id();
+    check_owner(meta.uid(), user)?;
+    if meta.is_dir() {
+        restrict_existing_dir(path, user)
     } else {
-        FILE_MODE
+        restrict_existing_file(path)
+    }
+}
+
+fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP)
+                || (error.raw_os_error() == Some(libc::ENOTDIR) && path.is_symlink())
+            {
+                symlink_refused(path)
+            } else {
+                error
+            }
+        })
+}
+
+fn restrict_existing_dir(path: &Path, user: u32) -> io::Result<()> {
+    let dir = open_dir_nofollow(path)?;
+    let meta = dir.metadata()?;
+    check_owner(meta.uid(), user)?;
+    dir.set_permissions(Permissions::from_mode(DIRECTORY_MODE))
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "calls fchmodat2(2) with AT_SYMLINK_NOFOLLOW to avoid opening a file descriptor"
+)]
+fn restrict_existing_file(path: &Path) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "the path contains a null byte"))?;
+    // SAFETY: `c_path` is a live NUL-terminated path for the whole call.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_fchmodat2,
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            FILE_MODE_T,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
     };
-    fs::set_permissions(path, Permissions::from_mode(mode))
+    if ret == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        // Linux `fchmodat2(..., AT_SYMLINK_NOFOLLOW)` rejects symlinks with EOPNOTSUPP.
+        Some(libc::EOPNOTSUPP)
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) =>
+        {
+            Err(symlink_refused(path))
+        }
+        // Kernels older than Linux 6.6 lack `fchmodat2(2)`.
+        Some(libc::ENOSYS) => fs::set_permissions(path, Permissions::from_mode(FILE_MODE)),
+        _ => Err(error),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[expect(
+    unsafe_code,
+    reason = "calls fchmodat(2) with AT_SYMLINK_NOFOLLOW to avoid opening a file descriptor"
+)]
+fn restrict_existing_file(path: &Path) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "the path contains a null byte"))?;
+    // SAFETY: `c_path` is a live NUL-terminated path for the whole call.
+    let ret = unsafe {
+        libc::fchmodat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            FILE_MODE_T,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Confirm the entry was not swapped to a symlink before `fchmodat` ran.
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(symlink_refused(path));
+    }
+    Ok(())
 }
 
 pub(super) fn check_owner_only(path: &Path) -> io::Result<()> {
@@ -93,15 +194,25 @@ pub(super) fn check_private(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn check_owner(owner: u32, user: u32) -> io::Result<()> {
+    if owner != user {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("it belongs to user {owner}, not to user {user}"),
+        ));
+    }
+    Ok(())
+}
+
 fn check_owner_and_mode(owner: u32, user: u32, mode: u32) -> io::Result<()> {
-    let problem = if owner != user {
-        format!("it belongs to user {owner}, not to user {user}")
-    } else if mode & WRITABLE_BY_OTHERS != 0 {
-        "every user can write to it".to_owned()
-    } else {
-        return Ok(());
-    };
-    Err(io::Error::new(ErrorKind::PermissionDenied, problem))
+    check_owner(owner, user)?;
+    if mode & WRITABLE_BY_OTHERS != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "every user can write to it",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn is_owned_by_user(path: &Path) -> io::Result<bool> {
@@ -244,5 +355,63 @@ mod tests {
         private::restrict_existing(&replaced).unwrap();
         assert_eq!(mode_of(&dir), 0o700);
         assert_eq!(mode_of(&replaced), 0o600);
+    }
+
+    #[test]
+    fn restrict_existing_refuses_foreign_owner_and_symlinks() {
+        let user = effective_user_id();
+        if user != 0 {
+            let error = private::restrict_existing(Path::new("/")).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(error.raw_os_error(), None);
+            assert_eq!(
+                error.to_string(),
+                format!("it belongs to user 0, not to user {user}")
+            );
+        }
+
+        let root = TempDir::new().unwrap();
+        let target_file = root.path().join("target-file");
+        fs::write(&target_file, "content").unwrap();
+        fs::set_permissions(&target_file, Permissions::from_mode(0o644)).unwrap();
+        let file_link = root.path().join("file-link");
+        symlink(&target_file, &file_link).unwrap();
+
+        let target_dir = root.path().join("target-dir");
+        fs::create_dir(&target_dir).unwrap();
+        fs::set_permissions(&target_dir, Permissions::from_mode(0o755)).unwrap();
+        let dir_link = root.path().join("dir-link");
+        symlink(&target_dir, &dir_link).unwrap();
+
+        for link in [&file_link, &dir_link] {
+            let error = private::restrict_existing(link).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                format!("`{}` is a symlink", link.display())
+            );
+        }
+        assert_eq!(mode_of(&target_file), 0o644);
+        assert_eq!(mode_of(&target_dir), 0o755);
+
+        // Even if swapped to a symlink after the initial metadata check, opening the directory
+        // with O_NOFOLLOW still refuses the link without touching the target.
+        let dir_error = restrict_existing_dir(&dir_link, user).unwrap_err();
+        assert_eq!(dir_error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            dir_error.to_string(),
+            format!("`{}` is a symlink", dir_link.display())
+        );
+        assert_eq!(mode_of(&target_dir), 0o755);
+
+        // Ownership is also re-checked against the open directory descriptor.
+        let wrong_user = user.wrapping_add(1);
+        let owner_error = restrict_existing_dir(&target_dir, wrong_user).unwrap_err();
+        assert_eq!(owner_error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            owner_error.to_string(),
+            format!("it belongs to user {user}, not to user {wrong_user}")
+        );
+        assert_eq!(mode_of(&target_dir), 0o755);
     }
 }
