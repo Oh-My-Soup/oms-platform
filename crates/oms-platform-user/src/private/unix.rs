@@ -414,4 +414,53 @@ mod tests {
         );
         assert_eq!(mode_of(&target_dir), 0o755);
     }
+
+    #[cfg(target_os = "linux")]
+    #[expect(
+        unsafe_code,
+        reason = "probes whether the running Linux kernel supports fchmodat2(2)"
+    )]
+    fn kernel_supports_fchmodat2(missing_path: &Path) -> bool {
+        let c_path = CString::new(missing_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a live NUL-terminated path for the whole call.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_fchmodat2,
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                FILE_MODE_T,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        ret == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn restrict_existing_file_refuses_symlink_without_changing_target() {
+        let root = TempDir::new().unwrap();
+        #[cfg(target_os = "linux")]
+        if !kernel_supports_fchmodat2(&root.path().join("missing-fchmodat2-probe")) {
+            return;
+        }
+
+        let target_file = root.path().join("target-file");
+        fs::write(&target_file, "content").unwrap();
+        fs::set_permissions(&target_file, Permissions::from_mode(0o644)).unwrap();
+        let file_link = root.path().join("file-link");
+        symlink(&target_file, &file_link).unwrap();
+
+        // Bypass `restrict_existing`'s upfront `symlink_metadata` check to exercise the
+        // AT_SYMLINK_NOFOLLOW defense directly as if the path were swapped to a symlink mid-call.
+        let error = restrict_existing_file(&file_link).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            format!("`{}` is a symlink", file_link.display())
+        );
+        assert_eq!(mode_of(&target_file), 0o644);
+
+        restrict_existing_file(&target_file).unwrap();
+        assert_eq!(mode_of(&target_file), 0o600);
+    }
 }
