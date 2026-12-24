@@ -8,8 +8,7 @@ use std::{
 };
 
 use oms_platform_fs_safe::{
-    ConfinedRoot, EntryKind, FsSafeError, SafeDir, WalkConfig, WalkLimitReason, glob_match,
-    walk_confined,
+    EntryKind, FsSafeError, SafeDir, WalkConfig, WalkLimitReason, glob_match, walk_confined,
 };
 
 struct TempWorkspace {
@@ -208,7 +207,7 @@ fn walk_confined_blocks_symlink_escape_and_rejects_follow_symlinks() {
     )
     .unwrap();
 
-    let root = ConfinedRoot::open(ws.path()).unwrap();
+    let root = SafeDir::open(ws.path()).unwrap();
 
     // Default walk (follow_symlinks = false): never descends into symlinked outside directory and
     // never reveals any entry from outside the root.
@@ -471,7 +470,6 @@ fn walk_confined_treats_glob_metacharacters_in_directory_names_literally_for_nes
         "pages/[...slug]",
         "[unclosed",
         "dir{1}",
-        "pkg?",
         "pkgA",
     ] {
         fs::create_dir_all(ws.path().join(dir)).unwrap();
@@ -503,16 +501,17 @@ fn walk_confined_treats_glob_metacharacters_in_directory_names_literally_for_nes
     fs::write(ws.path().join("dir{1}/a.bak"), b"ignored").unwrap();
     fs::write(ws.path().join("dir{1}/ok.txt"), b"keep").unwrap();
 
-    // `pkg?` must not match sibling `pkgA`.
-    fs::write(ws.path().join("pkg?/.gitignore"), b"*.gen\n").unwrap();
-    fs::write(ws.path().join("pkg?/a.gen"), b"ignored").unwrap();
-    fs::write(ws.path().join("pkg?/ok.txt"), b"keep").unwrap();
     fs::write(ws.path().join("pkgA/a.gen"), b"visible").unwrap();
 
     #[cfg(unix)]
     {
-        // On Unix `*` is a legal filename character; `src/*/.gitignore` must NEVER escape to
-        // sibling `src/other/`.
+        // On Unix `?` and `*` are legal filename characters; `pkg?/.gitignore` and
+        // `src/*/.gitignore` must NEVER escape to siblings `pkgA/` or `src/other/`.
+        fs::create_dir_all(ws.path().join("pkg?")).unwrap();
+        fs::write(ws.path().join("pkg?/.gitignore"), b"*.gen\n").unwrap();
+        fs::write(ws.path().join("pkg?/a.gen"), b"ignored").unwrap();
+        fs::write(ws.path().join("pkg?/ok.txt"), b"keep").unwrap();
+
         fs::create_dir_all(ws.path().join("src/*")).unwrap();
         fs::create_dir_all(ws.path().join("src/other")).unwrap();
         fs::write(ws.path().join("src/*/.gitignore"), b"*.out\n").unwrap();
@@ -545,12 +544,12 @@ fn walk_confined_treats_glob_metacharacters_in_directory_names_literally_for_nes
     assert!(!paths.contains(&"dir{1}/a.bak"));
     assert!(paths.contains(&"dir{1}/ok.txt"));
 
-    assert!(!paths.contains(&"pkg?/a.gen"));
-    assert!(paths.contains(&"pkg?/ok.txt"));
     assert!(paths.contains(&"pkgA/a.gen"));
 
     #[cfg(unix)]
     {
+        assert!(!paths.contains(&"pkg?/a.gen"));
+        assert!(paths.contains(&"pkg?/ok.txt"));
         assert!(!paths.contains(&"src/*/a.out"));
         assert!(paths.contains(&"src/*/keep.rs"));
         assert!(paths.contains(&"src/other/a.out"));

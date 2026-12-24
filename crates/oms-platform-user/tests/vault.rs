@@ -1,5 +1,6 @@
 //! Behavior-named integration tests for `oms_platform_user::vault`.
 
+#[cfg(unix)]
 use std::fs;
 
 use oms_platform_user::vault::{

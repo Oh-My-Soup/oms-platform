@@ -1,10 +1,13 @@
 //! Behavior-named integration tests for `oms-platform-pty`.
 
+#[cfg(unix)]
 use std::io::{ErrorKind, Read, Write};
 
+#[cfg(unix)]
+use oms_platform_pty::PtyCommand;
 use oms_platform_pty::{
-    DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, MAX_PTY_DIMENSION, MIN_PTY_DIMENSION, PtyCommand, PtyError,
-    PtySize, open_pty,
+    DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, MAX_PTY_DIMENSION, MIN_PTY_DIMENSION, PtyError, PtySize,
+    open_pty,
 };
 
 #[test]
