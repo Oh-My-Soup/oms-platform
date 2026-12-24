@@ -21,7 +21,7 @@ const WRITABLE_BY_GROUP: u32 = 0o020;
 const WRITABLE_BY_OTHERS: u32 = 0o002;
 
 /// Linux `fchmodat2(2)` syscall number (`__NR_fchmodat2`), or `None` on architectures whose
-/// number is not listed here (which fall back cleanly as if the kernel returned `ENOSYS`).
+/// number is not listed here (which fail closed as if the kernel returned `ENOSYS`).
 ///
 /// Defined locally instead of referencing `libc::SYS_fchmodat2` because `libc` <= 0.2.191 omits
 /// `SYS_fchmodat2` on `aarch64-unknown-linux-gnu` and several other Linux targets.
@@ -164,7 +164,15 @@ fn fchmodat2_nofollow(path: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn restrict_existing_file(path: &Path) -> io::Result<()> {
-    match fchmodat2_nofollow(path) {
+    restrict_existing_file_with(path, fchmodat2_nofollow)
+}
+
+#[cfg(target_os = "linux")]
+fn restrict_existing_file_with<F>(path: &Path, chmod_nofollow: F) -> io::Result<()>
+where
+    F: FnOnce(&Path) -> io::Result<()>,
+{
+    match chmod_nofollow(path) {
         Ok(()) => Ok(()),
         Err(error) => match error.raw_os_error() {
             // Linux `fchmodat2(..., AT_SYMLINK_NOFOLLOW)` rejects symlinks with EOPNOTSUPP.
@@ -173,9 +181,16 @@ fn restrict_existing_file(path: &Path) -> io::Result<()> {
             {
                 Err(symlink_refused(path))
             }
-            // Kernels older than Linux 6.6 (or Linux architectures without a local syscall
-            // number) lack `fchmodat2(2)`.
-            Some(libc::ENOSYS) => fs::set_permissions(path, Permissions::from_mode(FILE_MODE)),
+            // Fail closed when `fchmodat2(2)` is unavailable (Linux < 6.6 or unlisted arch):
+            // path-following `chmod(2)` would follow a swapped symlink, and opening a file
+            // descriptor would release SQLite's POSIX `fcntl` locks when closed.
+            Some(libc::ENOSYS) => Err(io::Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "cannot restrict `{}` without following symlinks: fchmodat2(2) is unavailable",
+                    path.display()
+                ),
+            )),
             _ => Err(error),
         },
     }
@@ -481,20 +496,57 @@ mod tests {
         assert_eq!(SYS_FCHMODAT2, Some(libc::SYS_fchmodat2));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
-    fn restrict_existing_file_refuses_symlink_without_changing_target() {
+    fn restrict_existing_file_fails_closed_when_fchmodat2_returns_enosys() {
         let root = TempDir::new().unwrap();
-        #[cfg(target_os = "linux")]
-        if !kernel_supports_fchmodat2(&root.path().join("missing-fchmodat2-probe")) {
-            return;
-        }
-
         let target_file = root.path().join("target-file");
         fs::write(&target_file, "content").unwrap();
         fs::set_permissions(&target_file, Permissions::from_mode(0o644)).unwrap();
         let file_link = root.path().join("file-link");
         symlink(&target_file, &file_link).unwrap();
+
+        let enosys = |_: &Path| Err(io::Error::from_raw_os_error(libc::ENOSYS));
+
+        let link_error = restrict_existing_file_with(&file_link, enosys).unwrap_err();
+        assert_eq!(link_error.kind(), ErrorKind::Unsupported);
+        assert!(
+            link_error
+                .to_string()
+                .contains("fchmodat2(2) is unavailable")
+        );
+        assert_eq!(mode_of(&target_file), 0o644);
+
+        let file_error = restrict_existing_file_with(&target_file, enosys).unwrap_err();
+        assert_eq!(file_error.kind(), ErrorKind::Unsupported);
+        assert!(
+            file_error
+                .to_string()
+                .contains("fchmodat2(2) is unavailable")
+        );
+        assert_eq!(mode_of(&target_file), 0o644);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn restrict_existing_file_refuses_symlink_without_changing_target() {
+        let root = TempDir::new().unwrap();
+        let target_file = root.path().join("target-file");
+        fs::write(&target_file, "content").unwrap();
+        fs::set_permissions(&target_file, Permissions::from_mode(0o644)).unwrap();
+        let file_link = root.path().join("file-link");
+        symlink(&target_file, &file_link).unwrap();
+
+        #[cfg(target_os = "linux")]
+        if !kernel_supports_fchmodat2(&root.path().join("missing-fchmodat2-probe")) {
+            let link_error = restrict_existing_file(&file_link).unwrap_err();
+            assert_eq!(link_error.kind(), ErrorKind::Unsupported);
+            assert_eq!(mode_of(&target_file), 0o644);
+            let file_error = restrict_existing_file(&target_file).unwrap_err();
+            assert_eq!(file_error.kind(), ErrorKind::Unsupported);
+            assert_eq!(mode_of(&target_file), 0o644);
+            return;
+        }
 
         // Bypass `restrict_existing`'s upfront `symlink_metadata` check to exercise the
         // AT_SYMLINK_NOFOLLOW defense directly as if the path were swapped to a symlink mid-call.
