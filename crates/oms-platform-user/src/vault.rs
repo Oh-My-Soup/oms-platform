@@ -18,7 +18,7 @@
 mod keychain;
 mod private_file;
 
-use std::{error::Error, fmt, io, path::PathBuf};
+use std::{error::Error, fmt, io, path::PathBuf, sync::Mutex};
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -58,6 +58,13 @@ const _: () = assert!(
         .saturating_add(MAX_TEMP_WRAPPER_OVERHEAD)
         <= MAX_FS_COMPONENT_BYTES
 );
+
+/// Serializes the create path across every store instance in this process.
+///
+/// Existing keys use the lock-free fast path. Creation is rare, and one process-wide lock avoids
+/// an unbounded per-entry lock registry while covering distinct store instances that share a
+/// backend.
+static LOAD_OR_CREATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Fixed 32-byte master key wrapper with redacted debugging and automatic zeroization on drop.
 ///
@@ -259,11 +266,21 @@ pub trait MasterKeyStore: Send + Sync {
 
     /// Loads the existing master key for `(service, account)`, or generates, stores, and returns a
     /// new 256-bit key if none exists yet.
+    ///
+    /// Concurrent callers in this process are serialized only after the initial lookup misses.
+    /// The second lookup under the lock ensures every caller receives the key that won creation.
     fn load_or_create_key(
         &self,
         service: &str,
         account: &str,
     ) -> Result<MasterKeyBytes, VaultError> {
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let _creation_guard = LOAD_OR_CREATE_LOCK.lock().map_err(|_| VaultError::Io {
+            context: "lock vault master-key creation",
+            source: io::Error::other("vault master-key creation lock is poisoned"),
+        })?;
         if let Some(existing) = self.load_key(service, account)? {
             return Ok(existing);
         }

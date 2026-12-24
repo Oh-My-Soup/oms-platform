@@ -2,6 +2,13 @@
 
 #[cfg(unix)]
 use std::fs;
+use std::{
+    io,
+    sync::{
+        Arc, Barrier, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use oms_platform_user::vault::{
     DefaultMasterKeyStore, MASTER_KEY_LEN, MAX_VAULT_IDENTIFIER_LEN, MasterKeyBytes,
@@ -9,6 +16,71 @@ use oms_platform_user::vault::{
     VaultPolicy,
 };
 use tempfile::TempDir;
+
+#[derive(Clone)]
+struct RacingKeyStore {
+    key: Arc<Mutex<Option<MasterKeyBytes>>>,
+    first_loads: Arc<AtomicUsize>,
+    first_load_barrier: Arc<Barrier>,
+}
+
+impl RacingKeyStore {
+    fn new() -> Self {
+        Self {
+            key: Arc::new(Mutex::new(None)),
+            first_loads: Arc::new(AtomicUsize::new(0)),
+            first_load_barrier: Arc::new(Barrier::new(2)),
+        }
+    }
+
+    fn locked_key(&self) -> Result<MutexGuard<'_, Option<MasterKeyBytes>>, VaultError> {
+        self.key.lock().map_err(|_| VaultError::Io {
+            context: "lock racing test key store",
+            source: io::Error::other("racing test key store lock is poisoned"),
+        })
+    }
+}
+
+impl MasterKeyStore for RacingKeyStore {
+    fn load_key(&self, _: &str, _: &str) -> Result<Option<MasterKeyBytes>, VaultError> {
+        if self.first_loads.fetch_add(1, Ordering::Relaxed) < 2 {
+            self.first_load_barrier.wait();
+        }
+        Ok(self.locked_key()?.clone())
+    }
+
+    fn store_key(&self, _: &str, _: &str, key: &MasterKeyBytes) -> Result<(), VaultError> {
+        *self.locked_key()? = Some(key.clone());
+        Ok(())
+    }
+
+    fn delete_key(&self, _: &str, _: &str) -> Result<bool, VaultError> {
+        Ok(self.locked_key()?.take().is_some())
+    }
+}
+
+#[test]
+fn concurrent_load_or_create_callers_receive_the_persisted_key() {
+    let store = RacingKeyStore::new();
+    let left_store = store.clone();
+    let right_store = store.clone();
+    let left = std::thread::spawn(move || {
+        left_store
+            .load_or_create_key("oms.auth", "concurrent")
+            .unwrap()
+    });
+    let right = std::thread::spawn(move || {
+        right_store
+            .load_or_create_key("oms.auth", "concurrent")
+            .unwrap()
+    });
+
+    let left = left.join().unwrap();
+    let right = right.join().unwrap();
+    let persisted = store.load_key("oms.auth", "concurrent").unwrap().unwrap();
+    assert_eq!(left, persisted);
+    assert_eq!(right, persisted);
+}
 
 #[test]
 fn master_key_debug_redacts_secret_material() {
