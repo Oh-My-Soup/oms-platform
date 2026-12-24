@@ -179,15 +179,19 @@ fn pty_master_observes_clean_eof_when_slave_is_dropped() {
     let (mut master, mut slave) = pair.into_parts();
 
     slave.write_all(b"final-bytes").unwrap();
+    // Drain written bytes before closing the last slave descriptor: macOS BSD PTYs can return
+    // immediate EOF on the master once the final slave FD closes, without draining unread output.
+    let mut collected = Vec::new();
+    let mut chunk = [0_u8; 64];
+    while !String::from_utf8_lossy(&collected).contains("final-bytes") {
+        let count = master.read(&mut chunk).unwrap();
+        assert!(count > 0, "unexpected EOF before receiving written bytes");
+        collected.extend_from_slice(&chunk[..count]);
+    }
     drop(slave);
 
-    let mut collected = Vec::new();
-    master.read_to_end(&mut collected).unwrap();
-    let text = String::from_utf8_lossy(&collected);
-    assert!(
-        text.contains("final-bytes"),
-        "expected buffered slave bytes before EOF, got {text:?}"
-    );
+    let mut remaining = Vec::new();
+    master.read_to_end(&mut remaining).unwrap();
 
     let mut extra = [0_u8; 8];
     assert_eq!(master.read(&mut extra).unwrap(), 0);
