@@ -1,5 +1,5 @@
 //! Windows `ConPTY` pseudoconsole backend (`CreatePseudoConsole` / `ResizePseudoConsole` /
-//! `ClosePseudoConsole` and `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`).
+//! `ReleasePseudoConsole` / `ClosePseudoConsole` and `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`).
 
 #![expect(
     unsafe_code,
@@ -18,23 +18,30 @@ use std::{
     process::{Command, Stdio},
     ptr,
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, Weak,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
+    thread,
 };
 
 use windows_sys::{
     Win32::{
-        Foundation::{INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{
+            DUPLICATE_SAME_ACCESS, DuplicateHandle, INVALID_HANDLE_VALUE, WAIT_FAILED,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         System::{
             Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Pipes::CreatePipe,
             Threading::{
-                CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-                EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-                InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-                STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+                CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW,
+                DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+                GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+                LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent,
+                TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects,
+                WaitForSingleObject,
             },
         },
     },
@@ -43,21 +50,55 @@ use windows_sys::{
 
 use crate::{
     PtyCommand, PtyError, PtyExitStatus, PtySize,
-    command::{build_windows_command_line, build_windows_environment_block},
+    command::{
+        build_windows_command_line, build_windows_environment_block, validate_windows_program,
+    },
 };
 
-/// RAII owner of a Windows `ConPTY` `HPCON` pseudoconsole handle.
-#[derive(Debug)]
-struct ConPtyHandle {
-    handle: HPCON,
-    packed_size: AtomicU32,
+type ReleasePseudoConsoleFn = unsafe extern "system" fn(HPCON) -> HRESULT;
+
+/// Dynamically resolves `ReleasePseudoConsole` from `kernel32.dll` (available on Windows 11 24H2+).
+fn resolve_release_pseudo_console() -> Option<ReleasePseudoConsoleFn> {
+    static RESOLVED: OnceLock<Option<ReleasePseudoConsoleFn>> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+        let kernel32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: `kernel32` is a NUL-terminated UTF-16 module name; `kernel32.dll` stays loaded
+        // for the entire lifetime of every Win32 process.
+        let module = unsafe { GetModuleHandleW(kernel32.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: `module` is the live `kernel32.dll` module handle and the symbol name is
+        // statically NUL-terminated ASCII.
+        let proc = unsafe { GetProcAddress(module, b"ReleasePseudoConsole\0".as_ptr()) }?;
+        // SAFETY: `ReleasePseudoConsole` in `kernel32.dll` has the exact Win32 ABI
+        // `unsafe extern "system" fn(HPCON) -> HRESULT`.
+        let func = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, ReleasePseudoConsoleFn>(
+                proc,
+            )
+        };
+        Some(func)
+    })
 }
 
-// SAFETY: Windows ConPTY handles (`HPCON`) are opaque kernel-managed handles safe to resize and
-// close from any thread, synchronized by `Arc` ownership for final closure.
+/// RAII owner of a Windows `ConPTY` `HPCON` pseudoconsole handle.
+///
+/// Serializes `ResizePseudoConsole`, `ReleasePseudoConsole`, and one-shot extraction for
+/// `ClosePseudoConsole` via `handle` so `ClosePseudoConsole` executes outside the mutex without
+/// racing against resize or blocking drops.
+#[derive(Debug)]
+struct ConPtyHandle {
+    handle: Mutex<Option<HPCON>>,
+    packed_size: AtomicU32,
+    released: AtomicBool,
+    shutdown_events: Mutex<Vec<Arc<OwnedHandle>>>,
+}
+
+// SAFETY: `HPCON` is a kernel-managed pseudoconsole handle; all concurrent operations are
+// synchronized through `self.handle`, `self.packed_size`, and `self.shutdown_events`.
 unsafe impl Send for ConPtyHandle {}
-// SAFETY: `ResizePseudoConsole` and atomic size tracking are safe across threads while the handle
-// remains open.
+// SAFETY: `ConPtyHandle` synchronizes all accesses to the underlying `HPCON` internally.
 unsafe impl Sync for ConPtyHandle {}
 
 impl ConPtyHandle {
@@ -77,16 +118,35 @@ impl ConPtyHandle {
         };
         check_hresult("CreatePseudoConsole", hr)?;
         Ok(Self {
-            handle,
+            handle: Mutex::new(Some(handle)),
             packed_size: AtomicU32::new(pack_size(size)),
+            released: AtomicBool::new(false),
+            shutdown_events: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn raw_handle(&self) -> Result<HPCON, PtyError> {
+        let guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.ok_or_else(|| {
+            io_err(
+                "ConPTY handle",
+                io::Error::new(ErrorKind::BrokenPipe, "pseudoconsole is already closed"),
+            )
         })
     }
 
     fn resize(&self, size: PtySize) -> Result<(), PtyError> {
         let coord = to_coord(size)?;
-        // SAFETY: `self.handle` is a live `HPCON` opened by `CreatePseudoConsole` and not yet
-        // closed.
-        let hr = unsafe { ResizePseudoConsole(self.handle, coord) };
+        let guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        let hpc = guard.ok_or_else(|| {
+            io_err(
+                "ResizePseudoConsole",
+                io::Error::new(ErrorKind::BrokenPipe, "pseudoconsole is already closed"),
+            )
+        })?;
+        // SAFETY: `hpc` is open and protected from concurrent closure while `guard` is held.
+        let hr = unsafe { ResizePseudoConsole(hpc, coord) };
+        drop(guard);
         check_hresult("ResizePseudoConsole", hr)?;
         self.packed_size.store(pack_size(size), Ordering::Relaxed);
         Ok(())
@@ -95,22 +155,161 @@ impl ConPtyHandle {
     fn size(&self) -> Result<PtySize, PtyError> {
         unpack_size(self.packed_size.load(Ordering::Relaxed))
     }
+
+    /// Hands pseudoconsole lifetime to the spawned child so [`crate::PtyMaster`] and
+    /// [`crate::PtyReader`] observe clean EOF once the child exits.
+    ///
+    /// - On Windows 11 24H2+, invokes `ReleasePseudoConsole` immediately after `CreateProcessW`.
+    /// - On older Windows releases, spawns a helper thread waiting on `child_handle` (and
+    ///   cancellable on drop) that calls `ClosePseudoConsole` asynchronously once the child exits
+    ///   so active readers drain pending output and observe EOF without deadlocking.
+    fn release_or_watch_child(self: &Arc<Self>, child_handle: &OwnedHandle) {
+        if let Some(release_fn) = resolve_release_pseudo_console() {
+            let guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(hpc) = *guard {
+                if self.released.load(Ordering::Acquire) {
+                    return;
+                }
+                // SAFETY: `hpc` is a live `HPCON` guarded against concurrent closure and
+                // `release_fn` was resolved from `kernel32.dll!ReleasePseudoConsole`.
+                let hr = unsafe { release_fn(hpc) };
+                if hr >= 0 {
+                    self.released.store(true, Ordering::Release);
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        let Ok(dup_child) = duplicate_process_handle(child_handle) else {
+            return;
+        };
+        let Ok(cancel_event) = create_manual_reset_event() else {
+            return;
+        };
+        let cancel_event = Arc::new(cancel_event);
+        {
+            let mut events = self
+                .shutdown_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            events.push(Arc::clone(&cancel_event));
+        }
+
+        let weak_console = Arc::downgrade(self);
+        drop(
+            thread::Builder::new()
+                .name("oms-conpty-eof".to_owned())
+                .spawn(move || {
+                    watch_child_exit_and_close(weak_console, &dup_child, &cancel_event);
+                }),
+        );
+    }
+
+    fn take_handle(&self) -> Option<HPCON> {
+        self.handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    fn close_now(&self) {
+        if let Some(hpc) = self.take_handle() {
+            // SAFETY: `hpc` was created by `CreatePseudoConsole`, removed exclusively via
+            // `take_handle`, and is closed once here outside the mutex.
+            unsafe { ClosePseudoConsole(hpc) };
+        }
+    }
 }
 
 impl Drop for ConPtyHandle {
     fn drop(&mut self) {
-        // SAFETY: `self.handle` was created by `CreatePseudoConsole` and is closed exactly once
-        // here when the final owner drops.
-        unsafe { ClosePseudoConsole(self.handle) };
+        let events = std::mem::take(
+            &mut *self
+                .shutdown_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for event in events {
+            // SAFETY: `event` is a live manual-reset event handle owned by `Arc<OwnedHandle>`.
+            unsafe { SetEvent(event.as_raw_handle()) };
+        }
+
+        if let Some(hpc) = self.take_handle() {
+            // Close asynchronously so dropping a pseudoconsole never deadlocks the caller thread
+            // even if an external handle still holds the output pipe open on older Windows builds.
+            let spawned = thread::Builder::new()
+                .name("oms-conpty-close".to_owned())
+                .spawn(move || {
+                    // SAFETY: `hpc` was removed exclusively from `self.handle` and is closed once.
+                    unsafe { ClosePseudoConsole(hpc) };
+                });
+            if spawned.is_err() {
+                // SAFETY: helper thread creation failed; all crate-owned output pipe handles are
+                // already dropped before `ConPtyHandle::drop`, so close `hpc` directly.
+                unsafe { ClosePseudoConsole(hpc) };
+            }
+        }
     }
+}
+
+fn watch_child_exit_and_close(
+    weak_console: Weak<ConPtyHandle>,
+    dup_child: &OwnedHandle,
+    cancel_event: &OwnedHandle,
+) {
+    let handles = [dup_child.as_raw_handle(), cancel_event.as_raw_handle()];
+    // SAFETY: both elements in `handles` are live waitable kernel handles for the full wait.
+    let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+    if status == WAIT_OBJECT_0
+        && let Some(console) = weak_console.upgrade()
+    {
+        console.close_now();
+    }
+}
+
+fn duplicate_process_handle(source: &OwnedHandle) -> io::Result<OwnedHandle> {
+    // SAFETY: `GetCurrentProcess` returns the always-valid current-process pseudo-handle.
+    let current = unsafe { GetCurrentProcess() };
+    let mut duplicated = ptr::null_mut();
+    // SAFETY: `source` is a live process handle, `current` is the current process pseudo-handle,
+    // and `duplicated` is a writable out-parameter; `bInheritHandle = 0`.
+    let ok = unsafe {
+        DuplicateHandle(
+            current,
+            source.as_raw_handle(),
+            current,
+            &raw mut duplicated,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `DuplicateHandle` succeeded and returned a freshly owned handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicated) })
+}
+
+fn create_manual_reset_event() -> io::Result<OwnedHandle> {
+    // SAFETY: creating an unnamed, non-inheritable, initially unsignalled manual-reset event takes
+    // null pointers for default security and unnamed object.
+    let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `CreateEventW` succeeded and returned a freshly owned event handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
 #[derive(Debug)]
 pub(crate) struct Master {
     // Field drop order is critical (Rust drops fields strictly in declaration order):
-    // `output` and `input` MUST be closed before `console` drops and invokes `ClosePseudoConsole`.
-    // Calling `ClosePseudoConsole` while the host read end of the output pipe (`output`) is still
-    // open and undrained deadlocks on Windows 10 and Windows 11 < 24H2.
+    // `output` and `input` MUST be closed before `console` drops. Both `Master` and `Reader`
+    // hold `Arc<ConPtyHandle>` after their `output: File`, so dropping `Master` while a cloned
+    // `Reader` is still open never closes `HPCON` prematurely or deadlocks.
     output: File,
     input: File,
     console: Arc<ConPtyHandle>,
@@ -118,7 +317,10 @@ pub(crate) struct Master {
 
 #[derive(Debug)]
 pub(crate) struct Reader {
+    // `output` MUST be declared before `_console` so the output pipe read end closes before
+    // the final `Arc<ConPtyHandle>` drops.
     output: File,
+    _console: Arc<ConPtyHandle>,
 }
 
 #[derive(Debug)]
@@ -189,7 +391,10 @@ impl Master {
     pub(crate) fn try_clone_reader(&self) -> Result<Reader, PtyError> {
         self.output
             .try_clone()
-            .map(|output| Reader { output })
+            .map(|output| Reader {
+                output,
+                _console: Arc::clone(&self.console),
+            })
             .map_err(|source| io_err("clone ConPTY reader", source))
     }
 
@@ -261,6 +466,7 @@ impl Slave {
     }
 
     pub(crate) fn spawn(self, command: &PtyCommand) -> Result<ChildProcess, PtyError> {
+        let app_name = validate_windows_program(command.get_program())?;
         let mut cmd_line = build_windows_command_line(command)?;
         let env_block = build_windows_environment_block(command)?;
         let current_dir = command
@@ -286,12 +492,12 @@ impl Slave {
         let mut process_info = PROCESS_INFORMATION::default();
         let creation_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
 
-        // SAFETY: `cmd_line`, `env_block`, `current_dir`, and `attributes` remain live for the
-        // duration of `CreateProcessW`; `startup` and `process_info` are valid structs; no handles
-        // are inherited (`bInheritHandles = 0`).
+        // SAFETY: `app_name`, `cmd_line`, `env_block`, `current_dir`, and `attributes` remain live
+        // for the duration of `CreateProcessW`; passing `app_name` as `lpApplicationName` prevents
+        // current-directory / PATH search; no handles are inherited (`bInheritHandles = 0`).
         let ok = unsafe {
             CreateProcessW(
-                ptr::null(),
+                app_name.as_ptr(),
                 cmd_line.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
@@ -314,6 +520,9 @@ impl Slave {
                 OwnedHandle::from_raw_handle(process_info.hThread),
             )
         };
+
+        self.console.release_or_watch_child(&handle);
+
         Ok(ChildProcess {
             handle,
             pid: process_info.dwProcessId,
@@ -413,6 +622,7 @@ struct ProcThreadAttributes(Vec<usize>);
 
 impl ProcThreadAttributes {
     fn new(console: &ConPtyHandle) -> Result<Self, PtyError> {
+        let hpc = console.raw_handle()?;
         let mut byte_len: usize = 0;
         // SAFETY: query-only call with null buffer to obtain required byte size.
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut byte_len) };
@@ -444,7 +654,7 @@ impl ProcThreadAttributes {
                 list.as_mut_ptr(),
                 0,
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                ptr::without_provenance::<c_void>(console.handle.cast_unsigned()),
+                ptr::without_provenance::<c_void>(hpc.cast_unsigned()),
                 size_of::<HPCON>(),
                 ptr::null_mut(),
                 ptr::null(),
