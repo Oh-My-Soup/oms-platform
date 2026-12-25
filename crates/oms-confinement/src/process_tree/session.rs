@@ -92,6 +92,7 @@ fn kill_session_with(
 
         let mut found_unsignalled = false;
         let mut saw_signalled_member = false;
+        let mut dead_pids = HashSet::new();
 
         for entry in fs::read_dir("/proc")? {
             let entry = entry?;
@@ -116,7 +117,14 @@ fn kill_session_with(
                     continue;
                 }
             };
-            if stat.session != leader_pid || stat.dead {
+            if stat.session != leader_pid {
+                continue;
+            }
+            if stat.dead {
+                dead_pids.insert(pid);
+                if signalled.contains(&(pid, stat.start_time)) {
+                    saw_signalled_member = true;
+                }
                 continue;
             }
             if !signalled.insert((pid, stat.start_time)) {
@@ -170,6 +178,7 @@ fn kill_session_with(
             sweep,
             pass_start_last_pid,
             &mut signalled_pids,
+            &mut dead_pids,
             &mut signal_group,
             &mut first_error,
         );
@@ -231,6 +240,7 @@ fn sweep_recent_pids(
     target: SweepTarget,
     start_last_pid: Option<u32>,
     signalled_pids: &mut HashSet<u32>,
+    dead_pids: &mut HashSet<u32>,
     signal_group: &mut impl FnMut(u32, libc::c_int) -> io::Result<()>,
     first_error: &mut Option<io::Error>,
 ) -> bool {
@@ -258,31 +268,39 @@ fn sweep_recent_pids(
         };
         let steps = distance.min(MAX_SWEEP_SPAN);
         for _ in 0..=steps {
-            if candidate > 1 && !signalled_pids.contains(&candidate) {
+            if candidate > 1
+                && !signalled_pids.contains(&candidate)
+                && !dead_pids.contains(&candidate)
+            {
                 if let Ok(raw_pid) = libc::pid_t::try_from(candidate) {
                     // SAFETY: `getsid` takes one integer and accesses no caller memory.
                     let member_session = unsafe { libc::getsid(raw_pid) };
                     if member_session == expected_session {
                         // SAFETY: `getpgid` takes one integer and accesses no caller memory.
                         let raw_group = unsafe { libc::getpgid(raw_pid) };
-                        let mut killed = false;
                         if let Ok(group) = u32::try_from(raw_group) {
                             if group > 1 {
                                 if let Err(error) = signal_group(group, libc::SIGKILL) {
                                     first_error.get_or_insert(error);
                                 }
-                                killed = true;
                             }
                         }
-                        if !killed {
-                            // SAFETY: `kill` takes two integers and accesses no caller memory.
-                            let ret = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
-                            if ret != 0 {
-                                let error = io::Error::last_os_error();
-                                if !is_process_gone(&error) {
-                                    first_error.get_or_insert(error);
-                                }
+                        // SAFETY: `kill` takes two integers and accesses no caller memory.
+                        let ret = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+                        if ret != 0 {
+                            let error = io::Error::last_os_error();
+                            if !is_process_gone(&error) {
+                                first_error.get_or_insert(error);
                             }
+                        }
+                        signalled_pids.insert(candidate);
+                        if is_pid_dead(candidate) {
+                            dead_pids.insert(candidate);
+                            if candidate == newest {
+                                break;
+                            }
+                            candidate = next_pid(candidate, target.pid_max);
+                            continue;
                         }
                         return true;
                     }
@@ -299,6 +317,13 @@ fn sweep_recent_pids(
         }
         thread::yield_now();
     }
+}
+
+fn is_pid_dead(pid: u32) -> bool {
+    fs::read(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|bytes| parse_stat(&bytes))
+        .is_some_and(|stat| stat.dead)
 }
 
 /// Whether the kernel still holds `leader_pid` in the PID namespace (for example as the session ID
@@ -647,6 +672,33 @@ mod tests {
         assert_eq!(pid_signals, [libc::SIGKILL]);
         assert_eq!(group_signals, [(pid, libc::SIGKILL)]);
         assert!(!session_still_exists(pid).expect("probe reaped empty session"));
+    }
+
+    #[test]
+    fn zombie_session_leader_within_sweep_window_does_not_loop_or_time_out() {
+        let mut child = spawn_session_sleeper();
+        let pid = child.id();
+
+        signal_process_group(pid, libc::SIGKILL).expect("kill session leader group");
+        let wait_zombie = Instant::now();
+        while !is_pid_dead(pid) {
+            assert!(
+                wait_zombie.elapsed() < Duration::from_secs(2),
+                "leader {pid} never became a zombie"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let started = Instant::now();
+        kill_session(pid, false).expect("zombie leader must not trigger sweep timeout");
+        let elapsed = started.elapsed();
+
+        let status = child.wait().expect("reap zombie leader");
+        assert!(!status.success());
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "kill_session on zombie leader took {elapsed:?}"
+        );
     }
 
     #[test]
