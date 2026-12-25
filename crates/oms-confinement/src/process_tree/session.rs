@@ -2,24 +2,32 @@
 
 #![expect(
     unsafe_code,
-    reason = "sends signals with pidfd_send_signal(2), killpg(3) and getpgrp(2)"
+    reason = "sends signals with pidfd_send_signal(2)/killpg(3) and inspects sessions via getsid(2)/getpgid(2)/fcntl(2)"
 )]
 
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io,
-    os::fd::{AsRawFd, RawFd},
+    io::{self, ErrorKind},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::net::UnixDatagram,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 /// Maximum time to spend chasing newly appearing unsignalled session members.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum open `/proc/<pid>` directory descriptors held in a single pass.
-const MAX_OPEN_MEMBERS: usize = 256;
-/// Maximum distinct process groups tracked for `SIGKILL` in a single pass.
-const MAX_TRACKED_GROUPS: usize = 1024;
+/// Fast `getsid` sweep window after a clean `/proc` pass to catch relay-forking processes whose
+/// members exit faster than `/proc/<pid>/stat` can be opened.
+const FAST_SWEEP_WINDOW: Duration = Duration::from_millis(25);
+/// PIDs checked behind `/proc/loadavg`'s `last_pid` at the start of a fast sweep.
+const SWEEP_LOOKBACK: u32 = 256;
+/// Maximum PIDs inspected per step of a fast sweep when PIDs advance rapidly.
+const MAX_SWEEP_SPAN: u32 = 4096;
+/// Fallback ceiling when `/proc/sys/kernel/pid_max` cannot be read.
+const DEFAULT_PID_MAX: u32 = 4_194_304;
 
 /// The fields of `/proc/<pid>/stat` that identify whether a process still has live threads, along
 /// with its group, session and start time.
@@ -38,16 +46,19 @@ pub(super) struct ProcessStat {
 /// a member exists. If `leader_reaped` is set and a process has the pid of the leader, the number
 /// was given to another session, and nothing is killed.
 ///
-/// Discovered process groups and individual processes are first frozen with `SIGSTOP` before
-/// `SIGKILL` is delivered, so forking members cannot outrun `/proc` enumeration. A process that
-/// already received `SIGKILL` cannot fork anymore, even if stuck in uninterruptible I/O, so the
-/// loop stops as soon as a pass finds no unsignalled live member.
+/// Discovered members and their process groups receive `SIGKILL` immediately during `/proc`
+/// enumeration. After a `/proc` pass finds no unsignalled live member, a fast `getsid` sweep over
+/// newly allocated PIDs catches relay-forking chains whose members exit before `/proc/<pid>/stat`
+/// can be opened. Once `leader_reaped` is set, `fcntl(F_SETOWN)` verifies whether the kernel still
+/// holds `leader_pid` for any member; if the session still exists without any already-signalled
+/// member visible in `/proc`, cleanup keeps sweeping until the session empties or fails with an
+/// error on timeout.
 ///
 /// # Errors
 ///
-/// Returns an I/O error if `/proc` cannot be read, if signalling a member failed, or if newly
-/// appearing unsignalled members keep the search running past [`SEARCH_TIMEOUT`] (reporting the
-/// first signal error if any occurred, otherwise [`io::ErrorKind::TimedOut`]).
+/// Returns an I/O error if `/proc` cannot be read, if signalling a member failed, or if members
+/// remain alive in the session past [`SEARCH_TIMEOUT`] (reporting the first error if any occurred,
+/// otherwise [`io::ErrorKind::TimedOut`]).
 pub(super) fn kill_session(leader_pid: u32, leader_reaped: bool) -> io::Result<()> {
     kill_session_with(
         leader_pid,
@@ -65,24 +76,22 @@ fn kill_session_with(
     mut signal_pid: impl FnMut(RawFd, libc::c_int) -> io::Result<()>,
     mut signal_group: impl FnMut(u32, libc::c_int) -> io::Result<()>,
 ) -> io::Result<()> {
-    // SAFETY: `getpgrp` takes no arguments and accesses no caller memory.
-    let own_pgrp = u32::try_from(unsafe { libc::getpgrp() }).unwrap_or(0);
     let started = Instant::now();
+    let pid_max = read_pid_max();
     let mut signalled = HashSet::new();
-    let mut groups = HashSet::new();
-    let mut members = Vec::new();
+    let mut signalled_pids = HashSet::new();
     let mut first_error = None;
 
     // A process that already received `SIGKILL` cannot fork anymore, even if it stays stuck in
-    // uninterruptible I/O. Stop as soon as a pass finds no unsignalled live member.
+    // uninterruptible I/O.
     loop {
         if leader_reaped && fs::exists(format!("/proc/{leader_pid}"))? {
             break;
         }
+        let pass_start_last_pid = read_last_pid();
 
-        groups.clear();
-        members.clear();
         let mut found_unsignalled = false;
+        let mut saw_signalled_member = false;
 
         for entry in fs::read_dir("/proc")? {
             let entry = entry?;
@@ -91,71 +100,279 @@ fn kill_session_with(
                 continue;
             };
             // The open directory names this process even if its pid is reused later.
-            let Ok(process) = File::open(entry.path()) else {
-                continue;
+            let process = match File::open(entry.path()) {
+                Ok(process) => process,
+                Err(error) if is_process_gone(&error) => continue,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
             };
-            let Some(stat) = read_stat(process.as_raw_fd()) else {
-                continue;
+            let stat = match read_stat(process.as_raw_fd()) {
+                Ok(Some(stat)) => stat,
+                Ok(None) => continue,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
             };
-            if stat.session != leader_pid || stat.dead || !signalled.insert((pid, stat.start_time))
-            {
+            if stat.session != leader_pid || stat.dead {
                 continue;
             }
+            if !signalled.insert((pid, stat.start_time)) {
+                saw_signalled_member = true;
+                continue;
+            }
+            signalled_pids.insert(pid);
             found_unsignalled = true;
 
-            // Freeze the process and its whole process group before killing so members cannot
-            // fork faster than `/proc` is scanned.
-            if let Err(error) = signal_pid(process.as_raw_fd(), libc::SIGSTOP) {
-                first_error.get_or_insert(error);
-            }
-            if stat.pgrp > 1 && stat.pgrp != own_pgrp && !groups.contains(&stat.pgrp) {
-                if groups.len() < MAX_TRACKED_GROUPS {
-                    groups.insert(stat.pgrp);
-                }
-                if let Err(error) = signal_group(stat.pgrp, libc::SIGSTOP) {
+            // Kill the whole process group and the process immediately; `SIGKILL` cannot be
+            // undone by peers (unlike `SIGSTOP`/`SIGCONT`) and stops further forking.
+            if stat.pgrp > 1 {
+                if let Err(error) = signal_group(stat.pgrp, libc::SIGKILL) {
                     first_error.get_or_insert(error);
                 }
             }
-            if members.len() < MAX_OPEN_MEMBERS {
-                members.push(process);
-            } else if let Err(error) = signal_pid(process.as_raw_fd(), libc::SIGKILL) {
-                first_error.get_or_insert(error);
-            }
-        }
-
-        if !found_unsignalled {
-            break;
-        }
-
-        for &pgrp in &groups {
-            if let Err(error) = signal_group(pgrp, libc::SIGKILL) {
-                first_error.get_or_insert(error);
-            }
-        }
-        for process in members.drain(..) {
             if let Err(error) = signal_pid(process.as_raw_fd(), libc::SIGKILL) {
                 first_error.get_or_insert(error);
             }
         }
 
-        if started.elapsed() >= timeout {
-            return Err(first_error.unwrap_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "processes of the confined session are still running",
-                )
-            }));
+        if found_unsignalled {
+            if started.elapsed() >= timeout {
+                return Err(first_error.unwrap_or_else(session_timeout_error));
+            }
+            thread::yield_now();
+            continue;
         }
-        thread::yield_now();
+
+        if leader_reaped {
+            if fs::exists(format!("/proc/{leader_pid}"))? {
+                break;
+            }
+            match session_still_exists(leader_pid) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let sweep = SweepTarget {
+            leader_pid,
+            leader_reaped,
+            pid_max,
+            window: FAST_SWEEP_WINDOW.min(remaining),
+        };
+        let found_in_sweep = sweep_recent_pids(
+            sweep,
+            pass_start_last_pid,
+            &mut signalled_pids,
+            &mut signal_group,
+            &mut first_error,
+        );
+        if found_in_sweep {
+            if started.elapsed() >= timeout {
+                return Err(first_error.unwrap_or_else(session_timeout_error));
+            }
+            continue;
+        }
+
+        if !leader_reaped {
+            break;
+        }
+        if fs::exists(format!("/proc/{leader_pid}"))? {
+            break;
+        }
+        match session_still_exists(leader_pid) {
+            Ok(false) => break,
+            Ok(true) if saw_signalled_member => break,
+            Ok(true) => {
+                if started.elapsed() >= timeout {
+                    return Err(first_error.unwrap_or_else(session_timeout_error));
+                }
+                thread::yield_now();
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+                break;
+            }
+        }
     }
 
     first_error.map_or(Ok(()), Err)
 }
 
-/// Read the stat of the process whose `/proc` directory is open as `process`. Returns `None` if the
-/// process is gone.
-fn read_stat(process: RawFd) -> Option<ProcessStat> {
-    parse_stat(&fs::read(format!("/proc/self/fd/{process}/stat")).ok()?)
+fn session_timeout_error() -> io::Error {
+    io::Error::new(
+        ErrorKind::TimedOut,
+        "processes of the confined session are still running",
+    )
+}
+
+fn is_process_gone(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[derive(Clone, Copy)]
+struct SweepTarget {
+    leader_pid: u32,
+    leader_reaped: bool,
+    pid_max: u32,
+    window: Duration,
+}
+
+/// Check newly allocated PIDs with `getsid(2)` for up to `target.window` to catch relay-forking
+/// chains whose members exit faster than `/proc/<pid>/stat` can be opened. Returns `true` if a new
+/// session member was discovered and signalled.
+fn sweep_recent_pids(
+    target: SweepTarget,
+    start_last_pid: Option<u32>,
+    signalled_pids: &mut HashSet<u32>,
+    signal_group: &mut impl FnMut(u32, libc::c_int) -> io::Result<()>,
+    first_error: &mut Option<io::Error>,
+) -> bool {
+    let Ok(expected_session) = libc::pid_t::try_from(target.leader_pid) else {
+        return false;
+    };
+    let Some(initial_pid) = start_last_pid.or_else(read_last_pid) else {
+        return false;
+    };
+    let sweep_started = Instant::now();
+    let mut cursor = wrap_sub_pid(initial_pid, SWEEP_LOOKBACK, target.pid_max);
+
+    loop {
+        if target.leader_reaped && matches!(session_still_exists(target.leader_pid), Ok(false)) {
+            return false;
+        }
+        let Some(newest) = read_last_pid() else {
+            return false;
+        };
+        let distance = pid_distance(cursor, newest, target.pid_max);
+        let mut candidate = if distance > MAX_SWEEP_SPAN {
+            wrap_sub_pid(newest, MAX_SWEEP_SPAN, target.pid_max)
+        } else {
+            cursor
+        };
+        let steps = distance.min(MAX_SWEEP_SPAN);
+        for _ in 0..=steps {
+            if candidate > 1 && !signalled_pids.contains(&candidate) {
+                if let Ok(raw_pid) = libc::pid_t::try_from(candidate) {
+                    // SAFETY: `getsid` takes one integer and accesses no caller memory.
+                    let member_session = unsafe { libc::getsid(raw_pid) };
+                    if member_session == expected_session {
+                        // SAFETY: `getpgid` takes one integer and accesses no caller memory.
+                        let raw_group = unsafe { libc::getpgid(raw_pid) };
+                        let mut killed = false;
+                        if let Ok(group) = u32::try_from(raw_group) {
+                            if group > 1 {
+                                if let Err(error) = signal_group(group, libc::SIGKILL) {
+                                    first_error.get_or_insert(error);
+                                }
+                                killed = true;
+                            }
+                        }
+                        if !killed {
+                            // SAFETY: `kill` takes two integers and accesses no caller memory.
+                            let ret = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+                            if ret != 0 {
+                                let error = io::Error::last_os_error();
+                                if !is_process_gone(&error) {
+                                    first_error.get_or_insert(error);
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                }
+            }
+            if candidate == newest {
+                break;
+            }
+            candidate = next_pid(candidate, target.pid_max);
+        }
+        cursor = newest;
+        if sweep_started.elapsed() >= target.window {
+            return false;
+        }
+        thread::yield_now();
+    }
+}
+
+/// Whether the kernel still holds `leader_pid` in the PID namespace (for example as the session ID
+/// of a surviving process after the leader itself was reaped).
+fn session_still_exists(leader_pid: u32) -> io::Result<bool> {
+    let raw_pid = libc::c_int::try_from(leader_pid)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "session leader PID out of range"))?;
+    let probe = UnixDatagram::unbound()?;
+    // SAFETY: `F_SETOWN` takes a single integer PID and accesses no caller memory.
+    let ret = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_SETOWN, raw_pid) };
+    if ret == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(error)
+}
+
+fn read_last_pid() -> Option<u32> {
+    fs::read_to_string("/proc/loadavg")
+        .ok()?
+        .split_ascii_whitespace()
+        .nth(4)?
+        .parse()
+        .ok()
+}
+
+fn read_pid_max() -> u32 {
+    fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|&limit| limit > 1)
+        .unwrap_or(DEFAULT_PID_MAX)
+}
+
+fn next_pid(pid: u32, pid_max: u32) -> u32 {
+    if pid >= pid_max {
+        1
+    } else {
+        pid.saturating_add(1)
+    }
+}
+
+fn wrap_sub_pid(pid: u32, delta: u32, pid_max: u32) -> u32 {
+    let clamped = pid.clamp(1, pid_max);
+    let offset = delta.checked_rem(pid_max).unwrap_or(0);
+    if clamped > offset {
+        clamped.saturating_sub(offset)
+    } else {
+        pid_max.saturating_sub(offset.saturating_sub(clamped))
+    }
+}
+
+fn pid_distance(from: u32, to: u32, pid_max: u32) -> u32 {
+    let from = from.clamp(1, pid_max);
+    let to = to.clamp(1, pid_max);
+    if to >= from {
+        to.saturating_sub(from)
+    } else {
+        pid_max.saturating_sub(from).saturating_add(to)
+    }
+}
+
+/// Read the stat of the process whose `/proc` directory is open as `process`. Returns `Ok(None)` if
+/// the process ended before its `stat` file could be read, and `Err` for unexpected I/O failures
+/// such as file descriptor exhaustion (`EMFILE`).
+fn read_stat(process: RawFd) -> io::Result<Option<ProcessStat>> {
+    match fs::read(format!("/proc/self/fd/{process}/stat")) {
+        Ok(bytes) => Ok(parse_stat(&bytes)),
+        Err(error) if is_process_gone(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Parse the content of `/proc/<pid>/stat`. The second field is the program name in parentheses,
@@ -361,8 +578,8 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "took {elapsed:?}; should stop as soon as no unsignalled process remains"
         );
-        assert_eq!(pid_signals, [libc::SIGSTOP, libc::SIGKILL]);
-        assert_eq!(group_signals, [(pid, libc::SIGSTOP), (pid, libc::SIGKILL)]);
+        assert_eq!(pid_signals, [libc::SIGKILL]);
+        assert_eq!(group_signals, [(pid, libc::SIGKILL)]);
     }
 
     #[test]
@@ -376,7 +593,7 @@ mod tests {
         child.kill().expect("clean up");
         child.wait().expect("clean up");
 
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
     }
 
     #[test]
@@ -403,12 +620,13 @@ mod tests {
     }
 
     #[test]
-    fn session_cleanup_stops_before_killing_groups_and_members() {
+    fn session_cleanup_kills_groups_and_members_directly_and_verifies_empty_session() {
         let mut child = spawn_session_sleeper();
         let pid = child.id();
         let mut pid_signals = Vec::new();
         let mut group_signals = Vec::new();
 
+        assert!(session_still_exists(pid).expect("probe live session"));
         kill_session_with(
             pid,
             false,
@@ -426,9 +644,17 @@ mod tests {
 
         let status = child.wait().expect("wait");
         assert!(!status.success());
-        assert_eq!(pid_signals.first().copied(), Some(libc::SIGSTOP));
-        assert!(pid_signals.contains(&libc::SIGKILL));
-        assert_eq!(group_signals.first().copied(), Some((pid, libc::SIGSTOP)));
-        assert!(group_signals.contains(&(pid, libc::SIGKILL)));
+        assert_eq!(pid_signals, [libc::SIGKILL]);
+        assert_eq!(group_signals, [(pid, libc::SIGKILL)]);
+        assert!(!session_still_exists(pid).expect("probe reaped empty session"));
+    }
+
+    #[test]
+    fn pid_ring_arithmetic_wraps_across_pid_max() {
+        assert_eq!(wrap_sub_pid(10, 15, 100), 95);
+        assert_eq!(wrap_sub_pid(50, 20, 100), 30);
+        assert_eq!(pid_distance(95, 10, 100), 15);
+        assert_eq!(pid_distance(30, 50, 100), 20);
+        assert_eq!(next_pid(100, 100), 1);
     }
 }

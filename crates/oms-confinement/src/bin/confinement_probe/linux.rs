@@ -10,6 +10,7 @@ pub(crate) fn run(name: &str, args: &[String]) -> bool {
         "sysv-ipc" => sysv_ipc(),
         "scheduling-priority" => scheduling_priority(args),
         "fork-in-new-group" => fork_in_new_group(),
+        "relay-fork-in-new-group" => relay_fork_in_new_group(),
         "pthread-exit-in-new-group" => pthread_exit_in_new_group(),
         _ => return false,
     }
@@ -323,6 +324,43 @@ fn fork_in_new_group() {
     }
 
     std::thread::sleep(std::time::Duration::from_secs(4));
+}
+
+/// Start a relay-forking chain in its own process group where EVERY member (including the group
+/// leader) immediately forks a successor and calls `_exit(0)`, so no stationary process remains
+/// in `/proc`. The session leader exits right after signalling readiness so the caller can also
+/// exercise post-reap cleanup.
+fn relay_fork_in_new_group() {
+    use std::io::Write as _;
+
+    // SAFETY: single-threaded helper process; child performs only basic syscalls and `_exit`.
+    let group_leader = unsafe { libc::fork() };
+    assert!(group_leader >= 0, "fork relay group leader");
+    if group_leader == 0 {
+        // SAFETY: `setpgid(0, 0)` takes only integer arguments and creates a new group in this
+        // session because this process is not the session leader.
+        if unsafe { libc::setpgid(0, 0) } != 0 {
+            // SAFETY: `_exit` ends the child immediately.
+            unsafe { libc::_exit(2) };
+        }
+        println!("RELAY:{}", process::id());
+        let _ = io::stdout().flush();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            // SAFETY: single-threaded relay process.
+            let next = unsafe { libc::fork() };
+            if next > 0 {
+                // SAFETY: `_exit` terminates the parent immediately so no member stays alive.
+                unsafe { libc::_exit(0) };
+            }
+            if next < 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        // SAFETY: `_exit` ends the final relay process immediately.
+        unsafe { libc::_exit(0) };
+    }
 }
 
 /// Fork a child into its own process group inside this session, spawn a worker thread, and exit

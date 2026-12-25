@@ -154,6 +154,48 @@ async fn killing_a_session_stops_a_forking_process_group() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killing_a_session_stops_a_relay_forking_group_with_no_stationary_member() {
+    let policy = ConfinementPolicy::new(PROBE, "domain-relay-forking")
+        .with_allow_subprocess(true)
+        .with_allow_process_groups(true);
+    for round in 0..5 {
+        let mut child =
+            spawn_confined(&policy, ["relay-fork-in-new-group"]).expect("spawn confined probe");
+        let mut reader = BufReader::new(child.take_stdout().expect("piped stdout"));
+        let mut line = String::new();
+        tokio::time::timeout(LONG_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .expect("timed out waiting for relay group start")
+            .expect("read relay start");
+        assert!(
+            line.trim().starts_with("RELAY:"),
+            "round {round}: unexpected line {line:?}"
+        );
+
+        // Wait for the session leader to exit and be reaped while the relay-forking group keeps
+        // running with no stationary process (every member forks and exits immediately).
+        assert!(
+            child.wait().await.expect("wait for leader").success(),
+            "round {round}: leader failed"
+        );
+
+        child
+            .kill_tree()
+            .await
+            .expect("kill_tree must stop relay-forking group");
+
+        // Every relay member inherits stdout; EOF proves no member survived `kill_tree`.
+        let mut tail = String::new();
+        let bytes_read = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut tail))
+            .await
+            .expect("stdout did not close after kill_tree; relay-forking member survived")
+            .expect("read stdout EOF");
+        assert_eq!(bytes_read, 0, "round {round}: unexpected trailing stdout");
+    }
+}
+
 /// Read `(state, num_threads)` from `/proc/<pid>/stat`, returning `None` once the process is gone.
 #[cfg(target_os = "linux")]
 fn stat_state_and_threads(pid: u32) -> Option<(String, u32)> {
