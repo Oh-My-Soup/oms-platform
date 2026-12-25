@@ -229,7 +229,7 @@ impl ConfinedRoot {
     }
 
     /// Opens the directory `components`, which is the root if there are none.
-    fn open_dirs(
+    pub(crate) fn open_dirs(
         &self,
         components: &[String],
         full_path: &str,
