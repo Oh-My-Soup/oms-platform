@@ -878,8 +878,9 @@ fn walk_confined_reports_truncated_invalid_utf8_unreadable_and_capped_gitignore(
 fn walk_confined_terminates_deterministically_when_glob_match_step_budget_is_exhausted() {
     let ws = TempWorkspace::new("glob-step-budget");
     // Construct 16 brace-heavy `.gitignore` patterns (~3,600 bytes each, under the 64 KiB cap)
-    // paired with long filenames to reliably exceed MAX_GLOB_MATCH_STEPS deterministically.
-    let pattern_line = format!("{}b\n", "{,a}".repeat(450));
+    // ending with a character class so the literal prefilter passes and every candidate exercises
+    // the Thompson NFA until MAX_GLOB_MATCH_STEPS is deterministically exhausted.
+    let pattern_line = format!("{}[b]\n", "{,a}".repeat(450));
     let mut gitignore = String::new();
     for _ in 0..16_usize {
         gitignore.push_str(&pattern_line);
@@ -905,14 +906,41 @@ fn walk_confined_terminates_deterministically_when_glob_match_step_budget_is_exh
 }
 
 #[test]
-fn walk_confined_records_invalid_gitignore_rule_problem_for_unparseable_rule() {
+fn walk_confined_records_invalid_gitignore_rule_problem_once_per_file() {
     let ws = TempWorkspace::new("gitignore-invalid-rule");
-    fs::write(ws.path().join(".gitignore"), "foo{\n*.tmp\n").unwrap();
+    // 300 invalid lines (> MAX_WALK_PROBLEMS = 256) must collapse into a single problem entry so
+    // later problems (such as an unreadable directory) are never evicted into `omitted_problems`.
+    let mut gitignore = String::new();
+    for idx in 0..300_usize {
+        writeln!(gitignore, "invalid_{idx:03}{{").unwrap();
+    }
+    gitignore.push_str("*.tmp\n");
+    fs::write(ws.path().join(".gitignore"), &gitignore).unwrap();
     fs::write(ws.path().join("keep.txt"), b"ok").unwrap();
     fs::write(ws.path().join("drop.tmp"), b"no").unwrap();
 
+    #[cfg(unix)]
+    let locked = ws.path().join("locked_sub");
+    #[cfg(unix)]
+    let locked_unreadable = {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("hidden.txt"), b"x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::read_dir(&locked).is_err()
+    };
+
     let root = SafeDir::open(ws.path()).unwrap();
     let report = walk_confined(&root, &WalkConfig::default()).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     let paths: Vec<&str> = report
         .entries
         .iter()
@@ -920,16 +948,38 @@ fn walk_confined_records_invalid_gitignore_rule_problem_for_unparseable_rule() {
         .collect();
     assert!(paths.contains(&"keep.txt"));
     assert!(!paths.contains(&"drop.tmp"));
-    assert!(report.problems.contains(&WalkProblem {
-        rel_path: ".gitignore".to_owned(),
-        reason: WalkProblemReason::GitignoreInvalidRule,
-    }));
+    let invalid_rule_count = report
+        .problems
+        .iter()
+        .filter(|problem| {
+            problem.rel_path == ".gitignore"
+                && problem.reason == WalkProblemReason::GitignoreInvalidRule
+        })
+        .count();
+    assert_eq!(
+        invalid_rule_count, 1,
+        "300 invalid rules in one .gitignore must record exactly one GitignoreInvalidRule problem: {:?}",
+        report.problems
+    );
+    assert_eq!(report.omitted_problems, 0);
+
+    #[cfg(unix)]
+    if locked_unreadable {
+        assert!(
+            report.problems.contains(&WalkProblem {
+                rel_path: "locked_sub".to_owned(),
+                reason: WalkProblemReason::PermissionDenied,
+            }),
+            "unreadable directory problem must not be evicted by invalid .gitignore lines: {:?}",
+            report.problems
+        );
+    }
 }
 
 #[test]
-fn walk_confined_completes_large_repo_with_234_rule_visual_studio_gitignore() {
-    // Representative 234-rule GitHub VisualStudio.gitignore covering plain names, suffix globs,
-    // prefix globs, prefix+suffix globs, character classes, and directory rules.
+fn walk_confined_completes_large_deep_repo_with_visual_studio_and_flutter_gitignore_rules() {
+    // Representative VisualStudio.gitignore plus Flutter's `ios`/`android` globstar rules
+    // (covering `**/ios/**/*.mode1v3`, `*.[Cc]ache`, `**/android/**/gradle-wrapper.jar`, etc.).
     const BASE_VS_RULES: &[&str] = &[
         "*.rsuser",
         "*.suo",
@@ -1108,6 +1158,43 @@ fn walk_confined_completes_large_repo_with_234_rule_visual_studio_gitignore() {
         "*.rej",
         "*.swp",
         "*.swo",
+        // Flutter `ios/` and `android/` globstar rules from `flutter/flutter/.gitignore`.
+        "**/ios/**/*.mode1v3",
+        "**/ios/**/*.mode2v3",
+        "**/ios/**/*.moved-aside",
+        "**/ios/**/*.pbxuser",
+        "**/ios/**/*.perspectivev3",
+        "**/ios/**/*sync/",
+        "**/ios/**/.sconsign.dblite",
+        "**/ios/**/.tags*",
+        "**/ios/**/.vagrant/",
+        "**/ios/**/DerivedData/",
+        "**/ios/**/Icon?",
+        "**/ios/**/Pods/",
+        "**/ios/**/.symlinks/",
+        "**/ios/**/profile",
+        "**/ios/**/xcuserdata",
+        "**/ios/.generated/",
+        "**/ios/Flutter/App.framework",
+        "**/ios/Flutter/Flutter.framework",
+        "**/ios/Flutter/Flutter.podspec",
+        "**/ios/Flutter/Generated.xcconfig",
+        "**/ios/Flutter/app.flx",
+        "**/ios/Flutter/app.zip",
+        "**/ios/Flutter/flutter_assets/",
+        "**/ios/Flutter/flutter_export_environment.sh",
+        "**/ios/ServiceDefinitions.json",
+        "**/ios/Runner/GeneratedPluginRegistrant.*",
+        "**/android/**/gradle-wrapper.jar",
+        "**/android/.gradle",
+        "**/android/captures/",
+        "**/android/gradlew",
+        "**/android/gradlew.bat",
+        "**/android/local.properties",
+        "**/android/**/GeneratedPluginRegistrant.java",
+        "**/android/key.properties",
+        "**/android/**/*.iml",
+        "**/android/**/build/",
     ];
 
     let mut rules: Vec<String> = BASE_VS_RULES
@@ -1115,35 +1202,70 @@ fn walk_confined_completes_large_repo_with_234_rule_visual_studio_gitignore() {
         .map(|rule| (*rule).to_owned())
         .collect();
     let mut extra = 0_usize;
-    while rules.len() < 234 {
+    while rules.len() < 260 {
         rules.push(format!("*.vs_ext_{extra:03}"));
         extra += 1;
     }
-    assert_eq!(rules.len(), 234);
 
-    let ws = TempWorkspace::new("visual-studio-gitignore");
+    let ws = TempWorkspace::new("flutter-and-vs-gitignore");
     fs::write(ws.path().join(".gitignore"), rules.join("\n")).unwrap();
 
-    // Populate ~4,000 source & test files plus ignored build outputs.
-    for dir_name in ["src", "lib", "docs", "test"] {
-        for sub in 0..10_usize {
-            let sub_dir = ws.path().join(dir_name).join(format!("mod_{sub:02}"));
+    // Populate 6,000+ files in deep directory hierarchies mimicking Flutter (`dev/`, `examples/`,
+    // `framework_pkg/`) so globstar rules must be rejected without running full NFA simulation on
+    // every deep path.
+    for root_dir in [
+        "dev/integration_tests/flutter_gallery/lib/studies",
+        "examples/platform_view/lib/src/widgets",
+        "framework_pkg/flutter/lib/src/rendering",
+        "framework_pkg/flutter_test/lib/src/matchers",
+    ] {
+        for sub in 0..15_usize {
+            let sub_dir = ws
+                .path()
+                .join(root_dir)
+                .join(format!("feature_{sub:02}/components/internal"));
             fs::create_dir_all(&sub_dir).unwrap();
             for file_idx in 0..100_usize {
-                fs::write(sub_dir.join(format!("item_{file_idx:03}.cs")), b"// ok").unwrap();
+                fs::write(
+                    sub_dir.join(format!("widget_implementation_{file_idx:03}.dart")),
+                    b"// ok",
+                )
+                .unwrap();
             }
         }
     }
+    fs::create_dir_all(ws.path().join("examples/hello/ios/Runner.xcodeproj/nested")).unwrap();
+    fs::write(
+        ws.path()
+            .join("examples/hello/ios/Runner.xcodeproj/nested/user.mode1v3"),
+        b"ignored",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.path().join("examples/hello/ios/Runner")).unwrap();
+    fs::write(
+        ws.path()
+            .join("examples/hello/ios/Runner/GeneratedPluginRegistrant.m"),
+        b"ignored",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.path().join("examples/hello/android/gradle/wrapper")).unwrap();
+    fs::write(
+        ws.path()
+            .join("examples/hello/android/gradle/wrapper/gradle-wrapper.jar"),
+        b"ignored",
+    )
+    .unwrap();
     fs::create_dir_all(ws.path().join("src/bin")).unwrap();
     fs::write(ws.path().join("src/bin/app.dll"), b"bin").unwrap();
     fs::write(ws.path().join("solution.suo"), b"ignored").unwrap();
+    fs::write(ws.path().join("entry.Cache"), b"ignored").unwrap();
 
     let root = SafeDir::open(ws.path()).unwrap();
     let report = walk_confined(&root, &WalkConfig::default()).unwrap();
 
     assert!(
         !report.truncated,
-        "234-rule VisualStudio.gitignore walk over 4,000 files must complete without truncation: {:?}",
+        "260-rule VS+Flutter .gitignore walk over 6,000+ deep files must complete without truncation: {:?}",
         report.limit_reason
     );
     assert_eq!(report.limit_reason, None);
@@ -1152,8 +1274,16 @@ fn walk_confined_completes_large_repo_with_234_rule_visual_studio_gitignore() {
         .iter()
         .map(|entry| entry.rel_path.as_str())
         .collect();
-    assert!(paths.contains(&"test/mod_09/item_099.cs"));
-    assert!(paths.contains(&"src/mod_00/item_000.cs"));
+    assert!(paths.contains(
+        &"framework_pkg/flutter/lib/src/rendering/feature_14/components/internal/widget_implementation_099.dart"
+    ));
+    assert!(paths.contains(
+        &"dev/integration_tests/flutter_gallery/lib/studies/feature_00/components/internal/widget_implementation_000.dart"
+    ));
+    assert!(!paths.contains(&"examples/hello/ios/Runner.xcodeproj/nested/user.mode1v3"));
+    assert!(!paths.contains(&"examples/hello/ios/Runner/GeneratedPluginRegistrant.m"));
+    assert!(!paths.contains(&"examples/hello/android/gradle/wrapper/gradle-wrapper.jar"));
     assert!(!paths.contains(&"solution.suo"));
+    assert!(!paths.contains(&"entry.Cache"));
     assert!(!paths.contains(&"src/bin/app.dll"));
 }

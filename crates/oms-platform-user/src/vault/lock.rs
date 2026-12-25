@@ -99,8 +99,7 @@ fn try_lock_with_deadline(
                         source: io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!(
-                                "timed out after {}s waiting for vault lock `{}`",
-                                timeout.as_secs(),
+                                "timed out after {timeout:?} waiting for vault lock `{}`",
                                 lock_path.display()
                             ),
                         ),
@@ -116,5 +115,44 @@ fn try_lock_with_deadline(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn try_lock_with_deadline_times_out_while_held_and_succeeds_after_release() {
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join(VAULT_LOCK_FILE_NAME);
+        let holder = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        let contender = File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+
+        holder.try_lock().unwrap();
+        let err =
+            try_lock_with_deadline(&contender, &lock_path, Duration::from_millis(30)).unwrap_err();
+        match err {
+            VaultError::Io { source, .. } => assert_eq!(source.kind(), io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut VaultError::Io, got {other:?}"),
+        }
+
+        holder.unlock().unwrap();
+        drop(holder);
+
+        try_lock_with_deadline(&contender, &lock_path, Duration::from_millis(100)).unwrap();
+        contender.unlock().unwrap();
     }
 }
