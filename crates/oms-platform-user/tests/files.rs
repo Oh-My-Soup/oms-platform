@@ -91,6 +91,23 @@ fn replacing_a_file_leaves_no_temporary_files() {
 }
 
 #[test]
+fn creating_a_file_if_absent_never_overwrites_and_leaves_no_temporary_files() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("exclusive");
+    assert!(private::create_file_if_absent(&path, b"first").unwrap());
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    assert_eq!(names_in(root.path()), ["exclusive"]);
+
+    assert!(!private::create_file_if_absent(&path, b"second").unwrap());
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    assert_eq!(names_in(root.path()), ["exclusive"]);
+
+    let error =
+        private::create_file_if_absent(&root.path().join("missing").join("file"), b"").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
+#[test]
 fn links_are_refused() {
     let root = TempDir::new().unwrap();
     let real = root.path().join("real");
@@ -112,6 +129,8 @@ fn links_are_refused() {
     assert!(private::restrict_existing(&link).is_err());
     assert!(private::replace_file(&link, b"content").is_err());
     assert!(private::replace_file(&link.join("file"), b"content").is_err());
+    assert!(private::create_file_if_absent(&link, b"content").is_err());
+    assert!(private::create_file_if_absent(&link.join("file"), b"content").is_err());
     assert_eq!(names_in(&real), [""; 0]);
     assert!(link.is_symlink());
 }

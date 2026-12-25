@@ -2,7 +2,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File},
+    fs::File,
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     process,
@@ -10,12 +10,13 @@ use std::{
 };
 
 use crate::{
-    paths::{rename, sync_directory},
+    paths::{hard_link, remove_file, rename, sync_directory},
     private,
 };
 
-/// Start of the names of the temporary files that [`private::replace_file`] and
-/// [`replace_public_file`] rename into place. A crash can leave such a file behind.
+/// Start of the names of the temporary files that [`private::replace_file`],
+/// [`private::create_file_if_absent`], and [`replace_public_file`] publish into place. A crash can
+/// leave such a file behind.
 pub const TEMP_FILE_PREFIX: &str = ".tmp-";
 
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(1);
@@ -31,13 +32,7 @@ pub(crate) fn replace(
     content: &[u8],
     create: fn(&Path) -> io::Result<File>,
 ) -> io::Result<()> {
-    let parent = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the path has no file name"))?;
+    let (parent, file_name) = target_parts(path)?;
     refuse_link(parent)?;
     refuse_link(path)?;
 
@@ -48,10 +43,49 @@ pub(crate) fn replace(
             clippy::let_underscore_must_use,
             reason = "best-effort cleanup; the write error is returned"
         )]
-        let _ = fs::remove_file(&temp_path);
+        let _ = remove_file(&temp_path);
     }
     published?;
     sync_directory(parent)
+}
+
+/// Writes `content` to a private temporary file, flushes it, and atomically publishes it at `path`
+/// only if `path` does not already exist.
+///
+/// Returns `Ok(true)` if `path` was created, or `Ok(false)` if an entry already existed at `path`
+/// (leaving the existing entry untouched and removing the temporary file).
+pub(crate) fn create_if_absent(
+    path: &Path,
+    content: &[u8],
+    create: fn(&Path) -> io::Result<File>,
+) -> io::Result<bool> {
+    let (parent, file_name) = target_parts(path)?;
+    refuse_link(parent)?;
+    refuse_link(path)?;
+
+    let (file, temp_path) = create_temp_file(parent, file_name, create)?;
+    let published = publish_if_absent(file, &temp_path, path, content);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort cleanup of the temporary file after hard-link publish or failure"
+    )]
+    let _ = remove_file(&temp_path);
+    let created = published?;
+    if created {
+        sync_directory(parent)?;
+    }
+    Ok(created)
+}
+
+fn target_parts(path: &Path) -> io::Result<(&Path, &OsStr)> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the path has no file name"))?;
+    Ok((parent, file_name))
 }
 
 /// Creates a file next to the target that no other writer uses.
@@ -82,6 +116,24 @@ fn publish(mut file: File, temp_path: &Path, target: &Path, content: &[u8]) -> i
     // A link can have appeared while the content was written.
     refuse_link(target)?;
     rename(temp_path, target)
+}
+
+fn publish_if_absent(
+    mut file: File,
+    temp_path: &Path,
+    target: &Path,
+    content: &[u8],
+) -> io::Result<bool> {
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+    // A link can have appeared while the content was written.
+    refuse_link(target)?;
+    match hard_link(temp_path, target) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Fails if `path` is a symlink or, on Windows, a junction.

@@ -130,6 +130,68 @@ impl PrivateFileKeyStore {
             .map_err(|error| map_storage_error(path, "write vault key file", error))
     }
 
+    /// Atomically creates a new private file at `path` with `bytes` only if `path` does not
+    /// already exist.
+    ///
+    /// Returns `Ok(true)` if this call created `path`, or `Ok(false)` if an entry already existed
+    /// at `path` (leaving it untouched).
+    pub(crate) fn create_private_blob_if_absent(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<bool, VaultError> {
+        self.ensure_private_dir()?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                verify_existing_file_meta(path, &meta)?;
+                check_private_strict(path)?;
+                return Ok(false);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(VaultError::Io {
+                    context: "inspect existing vault key file",
+                    source,
+                });
+            }
+        }
+        private::create_file_if_absent(path, bytes)
+            .map_err(|error| map_storage_error(path, "create vault key file", error))
+    }
+
+    fn load_or_create_key_with<F>(
+        &self,
+        service: &str,
+        account: &str,
+        before_create: F,
+    ) -> Result<MasterKeyBytes, VaultError>
+    where
+        F: FnOnce(),
+    {
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let _creation_guard = super::lock_in_process_creation()?;
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let path = self.key_path(service, account)?;
+        let created = MasterKeyBytes::generate()?;
+        before_create();
+        for _ in 0..super::MAX_CREATE_RETRIES {
+            if self.create_private_blob_if_absent(&path, created.as_bytes())? {
+                return Ok(created);
+            }
+            if let Some(existing) = self.load_key(service, account)? {
+                return Ok(existing);
+            }
+        }
+        Err(VaultError::Io {
+            context: "create vault master key",
+            source: io::Error::other("concurrent modification prevented master key creation"),
+        })
+    }
+
     /// Reads up to `max_bytes` from a verified private regular file at `path`, returning `Ok(None)`
     /// when absent or failing closed if permissions/ownership/symlink checks fail or the file
     /// exceeds `max_bytes`.
@@ -236,6 +298,59 @@ impl MasterKeyStore for PrivateFileKeyStore {
         let path = self.key_path(service, account)?;
         self.delete_private_blob(&path)
     }
+
+    fn load_or_create_key(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<MasterKeyBytes, VaultError> {
+        self.load_or_create_key_with(service, account, || {})
+    }
+}
+
+/// Opens (or creates) a hardened `0600` lock file inside a verified `0700` directory and acquires
+/// an exclusive OS file lock (`flock`) on it for cross-process creation serialization.
+#[cfg(target_os = "linux")]
+pub(crate) fn acquire_exclusive_lock_file(dir: &Path, file_name: &str) -> Result<File, VaultError> {
+    let store = PrivateFileKeyStore::new(dir.to_path_buf());
+    store.ensure_private_dir()?;
+    let lock_path = dir.join(file_name);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            verify_existing_file_meta(&lock_path, &meta)?;
+            check_private_strict(&lock_path)?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(VaultError::Io {
+                context: "inspect vault creation lock file",
+                source,
+            });
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                return VaultError::InsecureStorage {
+                    path: lock_path.clone(),
+                    reason: "refused symlink while opening vault creation lock file".to_owned(),
+                };
+            }
+            map_storage_error(&lock_path, "open vault creation lock file", error)
+        })?;
+    verify_opened_file(&lock_path, &file)?;
+    file.lock().map_err(|source| VaultError::Io {
+        context: "lock vault creation lock file",
+        source,
+    })?;
+    Ok(file)
 }
 
 fn verify_existing_file_meta(path: &Path, meta: &fs::Metadata) -> Result<(), VaultError> {
@@ -325,5 +440,40 @@ fn map_storage_error(path: &Path, context: &'static str, error: io::Error) -> Va
             context,
             source: error,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn load_or_create_converges_without_clobbering_when_another_process_creates_key_first() {
+        let temp = TempDir::new().unwrap();
+        let vault_dir = temp.path().join("vault");
+        let process_a = PrivateFileKeyStore::new(vault_dir.clone());
+        let process_b = PrivateFileKeyStore::new(vault_dir);
+        let winner_key = MasterKeyBytes::from_array([0x42; MASTER_KEY_LEN]);
+        let key_path = process_a.key_path("oms.auth", "raced").unwrap();
+
+        // Simulate Process B observing `load_key == None` and generating its own candidate key,
+        // while Process A wins and publishes `winner_key` right before Process B publishes.
+        let returned_by_b = process_b
+            .load_or_create_key_with("oms.auth", "raced", || {
+                assert!(
+                    process_a
+                        .create_private_blob_if_absent(&key_path, winner_key.as_bytes())
+                        .unwrap()
+                );
+            })
+            .unwrap();
+
+        assert_eq!(returned_by_b, winner_key);
+        assert_eq!(
+            process_a.load_key("oms.auth", "raced").unwrap(),
+            Some(winner_key)
+        );
     }
 }

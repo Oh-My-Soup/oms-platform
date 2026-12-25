@@ -224,6 +224,22 @@ impl MasterKeyStore for OsKeychainKeyStore {
             ActiveBackend::PrivateFile(store) => store.delete_key(service, account),
         }
     }
+
+    fn load_or_create_key(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<MasterKeyBytes, VaultError> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            ActiveBackend::LinuxSecretTool(backend) => backend.load_or_create_key(service, account),
+            #[cfg(target_os = "macos")]
+            ActiveBackend::MacOsSecurity(backend) => backend.load_or_create_key(service, account),
+            #[cfg(windows)]
+            ActiveBackend::WindowsDpapi(backend) => backend.load_or_create_key(service, account),
+            ActiveBackend::PrivateFile(store) => store.load_or_create_key(service, account),
+        }
+    }
 }
 
 fn require_fallback_dir(fallback_dir: Option<PathBuf>) -> Result<PathBuf, VaultError> {
@@ -301,6 +317,7 @@ fn write_secret_and_reap(
 #[derive(Debug, Clone)]
 struct LinuxSecretToolBackend {
     executable: PathBuf,
+    lock_dir: Option<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -396,7 +413,10 @@ impl LinuxSecretToolBackend {
         // live and the entry simply does not exist. Any stderr output (e.g. ServiceUnknown) or
         // other exit code indicates no working `org.freedesktop.secrets` service.
         if status.success() || (status.code() == Some(1) && !has_non_whitespace(&stderr)) {
-            return Ok(Self { executable });
+            return Ok(Self {
+                executable,
+                lock_dir: None,
+            });
         }
         Err(VaultError::KeychainUnavailable {
             reason: format!(
@@ -562,6 +582,50 @@ impl LinuxSecretToolBackend {
         }
         Ok(true)
     }
+
+    fn load_or_create_key(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<MasterKeyBytes, VaultError> {
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let _in_process = super::lock_in_process_creation()?;
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let lock_dir = match &self.lock_dir {
+            Some(dir) => dir.clone(),
+            None => default_secret_tool_lock_dir()?,
+        };
+        let _cross_process =
+            super::private_file::acquire_exclusive_lock_file(&lock_dir, "secret-tool-create.lock")?;
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let created = MasterKeyBytes::generate()?;
+        self.store_key(service, account, &created)?;
+        Ok(created)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn default_secret_tool_lock_dir() -> Result<PathBuf, VaultError> {
+    if let Some(base) = crate::data_home() {
+        return Ok(base.join("oms").join("vault-locks"));
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let path = PathBuf::from(runtime_dir);
+        if path.is_absolute() {
+            return Ok(path.join("oms-vault-locks"));
+        }
+    }
+    Err(VaultError::InsecureStorage {
+        path: PathBuf::new(),
+        reason: "unable to determine an absolute private user directory for keychain lock"
+            .to_owned(),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -685,6 +749,17 @@ impl MacOsSecurityBackend {
         account: &str,
         key: &MasterKeyBytes,
     ) -> Result<(), VaultError> {
+        self.store_key_with_mode(service, account, key, true)
+            .map(|_| ())
+    }
+
+    fn store_key_with_mode(
+        &self,
+        service: &str,
+        account: &str,
+        key: &MasterKeyBytes,
+        replace: bool,
+    ) -> Result<MasterKeyBytes, VaultError> {
         validate_identifier("service", service)?;
         validate_identifier("account", account)?;
 
@@ -701,7 +776,9 @@ impl MacOsSecurityBackend {
             })?;
 
         let mut hex = encode_key_hex(key);
-        let mut script = format!("add-generic-password -U -s {service} -a {account} -w {hex}\n");
+        let update_flag = if replace { "-U " } else { "" };
+        let mut script =
+            format!("add-generic-password {update_flag}-s {service} -a {account} -w {hex}\n");
         hex.zeroize();
 
         let mut output = write_secret_and_reap(
@@ -712,29 +789,33 @@ impl MacOsSecurityBackend {
             "wait security -i",
         )?;
         // In `-i` interactive mode, `/usr/bin/security` exits 0 on EOF even when
-        // `add-generic-password` fails (e.g. locked keychain / `errSecInteractionNotAllowed`) and
-        // reports errors only on stderr. Fail closed on any non-empty stderr AND verify
-        // persistence by reading back the stored key. Never embed raw stderr in the error message
-        // in case `security -i` echoed the command line containing the hex secret.
+        // `add-generic-password` fails (e.g. locked keychain / `errSecInteractionNotAllowed`, or
+        // `errSecDuplicateItem` when `replace` is false) and reports errors only on stderr. Fail
+        // closed on any non-empty stderr AND verify persistence by reading back the stored key.
+        // Never embed raw stderr in the error message in case `security -i` echoed the command
+        // line containing the hex secret.
         let has_stderr = has_non_whitespace(&output.stderr);
         output.stdout.zeroize();
         output.stderr.zeroize();
 
-        if !output.status.success() {
+        if !output.status.success() || has_stderr {
+            if !replace && let Some(existing) = self.load_key(service, account)? {
+                return Ok(existing);
+            }
+            let reason = if output.status.success() {
+                "add-generic-password reported an error on stderr".to_owned()
+            } else {
+                format!("add-generic-password exited with status {}", output.status)
+            };
             return Err(VaultError::KeychainBackend {
                 backend: "security",
-                reason: format!("add-generic-password exited with status {}", output.status),
-            });
-        }
-        if has_stderr {
-            return Err(VaultError::KeychainBackend {
-                backend: "security",
-                reason: "add-generic-password reported an error on stderr".to_owned(),
+                reason,
             });
         }
 
         match self.load_key(service, account)? {
-            Some(stored) if stored == *key => Ok(()),
+            Some(stored) if stored == *key => Ok(stored),
+            Some(existing) if !replace => Ok(existing),
             Some(_) => Err(VaultError::KeychainBackend {
                 backend: "security",
                 reason: "stored master key failed read-back verification".to_owned(),
@@ -744,6 +825,22 @@ impl MacOsSecurityBackend {
                 reason: "add-generic-password did not persist master key".to_owned(),
             }),
         }
+    }
+
+    fn load_or_create_key(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<MasterKeyBytes, VaultError> {
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let _in_process = super::lock_in_process_creation()?;
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let created = MasterKeyBytes::generate()?;
+        self.store_key_with_mode(service, account, &created, false)
     }
 
     fn delete_key(&self, service: &str, account: &str) -> Result<bool, VaultError> {
@@ -841,6 +938,45 @@ impl WindowsDpapiBackend {
     fn delete_key(&self, service: &str, account: &str) -> Result<bool, VaultError> {
         let path = self.blob_path(service, account)?;
         self.storage.delete_private_blob(&path)
+    }
+
+    fn load_or_create_key(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<MasterKeyBytes, VaultError> {
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let _in_process = super::lock_in_process_creation()?;
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let path = self.blob_path(service, account)?;
+        let created = MasterKeyBytes::generate()?;
+        let entropy = Self::entropy(service, account);
+        let ciphertext =
+            crate::windows::dpapi_protect(created.as_bytes(), &entropy).map_err(|_| {
+                VaultError::KeychainBackend {
+                    backend: "windows-dpapi",
+                    reason: "CryptProtectData failed".to_owned(),
+                }
+            })?;
+        for _ in 0..super::MAX_CREATE_RETRIES {
+            if self
+                .storage
+                .create_private_blob_if_absent(&path, &ciphertext)?
+            {
+                return Ok(created);
+            }
+            if let Some(existing) = self.load_key(service, account)? {
+                return Ok(existing);
+            }
+        }
+        Err(VaultError::Io {
+            context: "create Windows DPAPI vault master key",
+            source: std::io::Error::other("concurrent modification prevented master key creation"),
+        })
     }
 }
 

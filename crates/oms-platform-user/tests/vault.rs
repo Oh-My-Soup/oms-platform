@@ -1,13 +1,14 @@
 //! Behavior-named integration tests for `oms_platform_user::vault`.
 
-#[cfg(unix)]
-use std::fs;
 use std::{
-    io,
+    fs, io,
+    path::PathBuf,
+    process::Command,
     sync::{
         Arc, Barrier, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use oms_platform_user::vault::{
@@ -399,5 +400,142 @@ fn os_keychain_store_respects_policy_without_silent_downgrade() {
             fallback_store.load_key("oms.auth", "fallback").unwrap(),
             Some(created)
         );
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
+            out.push(char::from(lo));
+        }
+    }
+    out
+}
+
+#[test]
+fn cross_process_load_or_create_converges_on_one_persisted_key() {
+    const ENV_VAULT_DIR: &str = "OMS_TEST_CROSS_PROC_VAULT_DIR";
+    const ENV_READY_FILE: &str = "OMS_TEST_CROSS_PROC_READY_FILE";
+    const ENV_START_FILE: &str = "OMS_TEST_CROSS_PROC_START_FILE";
+    const ENV_ACCOUNT: &str = "OMS_TEST_CROSS_PROC_ACCOUNT";
+    const ENV_MODE: &str = "OMS_TEST_CROSS_PROC_MODE";
+
+    if let Ok(vault_dir) = std::env::var(ENV_VAULT_DIR) {
+        let ready_file = PathBuf::from(std::env::var(ENV_READY_FILE).unwrap());
+        let start_file = PathBuf::from(std::env::var(ENV_START_FILE).unwrap());
+        let account = std::env::var(ENV_ACCOUNT).unwrap();
+        let mode = std::env::var(ENV_MODE).unwrap();
+
+        fs::write(&ready_file, b"ready").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !start_file.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for parent start signal"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let key = match mode.as_str() {
+            "private-file" => PrivateFileKeyStore::new(PathBuf::from(vault_dir))
+                .load_or_create_key("oms.auth", &account)
+                .unwrap(),
+            "os-private-only" => OsKeychainKeyStore::new(
+                VaultPolicy::PrivateFileOnly,
+                Some(PathBuf::from(vault_dir)),
+            )
+            .unwrap()
+            .load_or_create_key("oms.auth", &account)
+            .unwrap(),
+            other => panic!("unexpected mode: {other}"),
+        };
+        println!("VAULT_KEY={}", hex_encode(key.as_bytes()));
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let worker_count = 6_usize;
+
+    for (round, mode) in [
+        ("r0", "private-file"),
+        ("r1", "private-file"),
+        ("r2", "os-private-only"),
+        ("r3", "os-private-only"),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let vault_dir = temp.path().join("vault");
+        let ready_dir = temp.path().join("ready");
+        let start_file = temp.path().join("start");
+        fs::create_dir(&ready_dir).unwrap();
+
+        let mut children = Vec::with_capacity(worker_count);
+        let mut ready_files = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let ready_file = ready_dir.join(format!("worker-{index}"));
+            let child = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "cross_process_load_or_create_converges_on_one_persisted_key",
+                    "--nocapture",
+                ])
+                .env(ENV_VAULT_DIR, &vault_dir)
+                .env(ENV_READY_FILE, &ready_file)
+                .env(ENV_START_FILE, &start_file)
+                .env(ENV_ACCOUNT, round)
+                .env(ENV_MODE, mode)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            children.push(child);
+            ready_files.push(ready_file);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready_files.iter().all(|path| path.exists()) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for worker processes in round {round}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Release all child OS processes simultaneously to race on creating the new vault key.
+        fs::write(&start_file, b"go").unwrap();
+
+        let mut observed = Vec::with_capacity(worker_count);
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "worker failed in round {round}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let key_hex = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("VAULT_KEY="))
+                .expect("worker output missing VAULT_KEY=")
+                .to_owned();
+            assert_eq!(key_hex.len(), MASTER_KEY_LEN * 2);
+            observed.push(key_hex);
+        }
+
+        let persisted = PrivateFileKeyStore::new(vault_dir)
+            .load_key("oms.auth", round)
+            .unwrap()
+            .expect("winning master key must be persisted on disk");
+        let expected_hex = hex_encode(persisted.as_bytes());
+        for (index, key_hex) in observed.iter().enumerate() {
+            assert_eq!(
+                key_hex, &expected_hex,
+                "worker {index} in round {round} ({mode}) diverged from persisted key"
+            );
+        }
     }
 }

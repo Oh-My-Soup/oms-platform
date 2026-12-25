@@ -66,7 +66,10 @@ fn linux_secret_tool_backend_round_trips_secret_via_stdin_with_end_of_options_se
     )
     .unwrap();
 
-    let backend = LinuxSecretToolBackend { executable: script };
+    let backend = LinuxSecretToolBackend {
+        executable: script,
+        lock_dir: None,
+    };
     assert_eq!(backend.load_key("oms.auth", "default").unwrap(), None);
 
     let key = MasterKeyBytes::from_array([0xAB; 32]);
@@ -377,7 +380,10 @@ fn linux_secret_tool_delete_clears_corrupted_entries_and_surfaces_backend_errors
     )
     .unwrap();
 
-    let backend = LinuxSecretToolBackend { executable: script };
+    let backend = LinuxSecretToolBackend {
+        executable: script,
+        lock_dir: None,
+    };
 
     // Both non-hex ASCII and non-UTF-8 corrupted entries fail `load_key` with InvalidKeyMaterial,
     // yet `delete_key` must still clear them via `secret-tool clear` and return Ok(true).
@@ -412,6 +418,7 @@ fn linux_secret_tool_delete_clears_corrupted_entries_and_surfaces_backend_errors
     .unwrap();
     let failing_backend = LinuxSecretToolBackend {
         executable: failing_script,
+        lock_dir: None,
     };
     assert!(matches!(
         failing_backend.delete_key("oms.auth", "default"),
@@ -419,4 +426,156 @@ fn linux_secret_tool_delete_clears_corrupted_entries_and_surfaces_backend_errors
     ));
     let failing_logged = fs::read_to_string(&failing_log).unwrap();
     assert!(!failing_logged.contains("clear"));
+}
+
+#[test]
+fn macos_security_load_or_create_converges_without_clobbering_existing_item() {
+    let _guard = lock_script_exec();
+    let dir = TempDir::new().unwrap();
+    let data_file = dir.path().join("keychain.hex");
+    let script = dir.path().join("fake-security-no-clobber");
+    write_script(
+        &script,
+        &format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               -i)\n\
+                 IFS= read -r line\n\
+                 set -- $line\n\
+                 if [ \"$2\" = \"-U\" ]; then\n\
+                   printf '%s' \"$8\" > '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ -f '{}' ]; then\n\
+                   echo 'security: The specified item already exists in the keychain.' >&2\n\
+                   exit 0\n\
+                 fi\n\
+                 printf '%s' \"$7\" > '{}'\n\
+                 exit 0\n\
+                 ;;\n\
+               find-generic-password)\n\
+                 if [ -f '{}' ]; then\n\
+                   cat '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 44\n\
+                 ;;\n\
+               *)\n\
+                 exit 2\n\
+                 ;;\n\
+             esac\n",
+            data_file.display(),
+            data_file.display(),
+            data_file.display(),
+            data_file.display(),
+            data_file.display(),
+        ),
+        0o700,
+    )
+    .unwrap();
+
+    let backend = MacOsSecurityBackend { executable: script };
+
+    // First load_or_create_key creates without `-U` and persists the generated key.
+    let created = backend.load_or_create_key("oms.auth", "default").unwrap();
+    assert_eq!(
+        backend.load_key("oms.auth", "default").unwrap(),
+        Some(created.clone())
+    );
+
+    // Simulate another process racing past initial `load_key` and attempting create-if-absent
+    // with a distinct candidate key: must NOT overwrite `created` and must return `created`.
+    let losing_candidate = MasterKeyBytes::from_array([0xEE; 32]);
+    assert_ne!(losing_candidate, created);
+    let converged = backend
+        .store_key_with_mode("oms.auth", "default", &losing_candidate, false)
+        .unwrap();
+    assert_eq!(converged, created);
+    assert_eq!(
+        backend.load_key("oms.auth", "default").unwrap(),
+        Some(created)
+    );
+}
+
+#[test]
+fn linux_secret_tool_load_or_create_serializes_with_cross_process_lock_file() {
+    let _guard = lock_script_exec();
+    let dir = TempDir::new().unwrap();
+    let data_file = dir.path().join("stored.hex");
+    let store_count = dir.path().join("store.count");
+    let lock_dir = dir.path().join("locks");
+    let script = dir.path().join("fake-secret-tool-locked");
+    write_script(
+        &script,
+        &format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               store)\n\
+                 printf 'x\\n' >> '{}'\n\
+                 cat > '{}'\n\
+                 exit 0\n\
+                 ;;\n\
+               lookup)\n\
+                 if [ -f '{}' ]; then\n\
+                   cat '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n\
+                 ;;\n\
+               *)\n\
+                 exit 2\n\
+                 ;;\n\
+             esac\n",
+            store_count.display(),
+            data_file.display(),
+            data_file.display(),
+            data_file.display(),
+        ),
+        0o700,
+    )
+    .unwrap();
+
+    let backend = LinuxSecretToolBackend {
+        executable: script,
+        lock_dir: Some(lock_dir.clone()),
+    };
+
+    // Hold the cross-process lock file as if another OS process won creation first.
+    let held_lock = super::super::private_file::acquire_exclusive_lock_file(
+        &lock_dir,
+        "secret-tool-create.lock",
+    )
+    .unwrap();
+
+    let racing_backend = backend.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        entered_tx.send(()).unwrap();
+        racing_backend
+            .load_or_create_key("oms.auth", "serialized")
+            .unwrap()
+    });
+    entered_rx.recv().unwrap();
+    thread::sleep(Duration::from_millis(40));
+    assert!(
+        !worker.is_finished(),
+        "second creator must block while another process holds the cross-process lock"
+    );
+
+    // Winning process writes the master key and releases the cross-process lock.
+    let winner = MasterKeyBytes::from_array([0x77; 32]);
+    backend
+        .store_key("oms.auth", "serialized", &winner)
+        .unwrap();
+    drop(held_lock);
+
+    let returned = worker.join().unwrap();
+    assert_eq!(returned, winner);
+    assert_eq!(
+        backend.load_key("oms.auth", "serialized").unwrap(),
+        Some(winner)
+    );
+    // `secret-tool store` must have run exactly once (from the winner), never clobbered.
+    let stores = fs::read_to_string(&store_count).unwrap();
+    assert_eq!(stores.lines().count(), 1);
 }
