@@ -360,6 +360,25 @@ mod tests {
         assert_eq!(error.to_string(), "other users can access it");
     }
 
+    #[test]
+    fn a_sqlite_sidecar_that_cannot_be_restricted_is_an_error() {
+        let root = TempDir::new().unwrap();
+        let database = root.path().join("store.sqlite");
+        private::prepare_private_sqlite_file(&database).unwrap();
+        let sidecar = root.path().join("store.sqlite-wal");
+        fs::write(&sidecar, "wal").unwrap();
+
+        // Rules for the owner role take away the right to change the rules. Wine and shells with
+        // the restore privilege ignore that.
+        give_rules(&sidecar, "D:P(A;;FR;;;OW)");
+        if private::restrict_existing(&sidecar).is_ok() {
+            return;
+        }
+
+        let error = private::harden_sqlite_db_files(&database).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
+
     /// The links inherit the rules of the private directory, so only their kind gives them away.
     #[test]
     fn links_are_not_private() {

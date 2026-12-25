@@ -4,6 +4,7 @@
 //! rules admit only the user and the system account and ignore the rules of the parent directory.
 //! Both apply from the moment of creation.
 
+mod sqlite;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -15,6 +16,7 @@ use std::{
     path::Path,
 };
 
+pub use self::sqlite::{harden_sqlite_db_files, prepare_private_sqlite_file};
 #[cfg(unix)]
 use self::unix as system;
 #[cfg(windows)]

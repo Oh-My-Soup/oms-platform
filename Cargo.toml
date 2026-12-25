@@ -3,6 +3,7 @@ members = [
     "crates/oms-confinement",
     "crates/oms-platform-fs-safe",
     "crates/oms-platform-ipc",
+    "crates/oms-platform-pty",
     "crates/oms-platform-user",
 ]
 resolver = "3"

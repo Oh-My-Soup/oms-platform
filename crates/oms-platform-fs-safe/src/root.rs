@@ -180,7 +180,15 @@ impl ConfinedRoot {
             ConfinedDir::Root(root) => root.reopen(rel)?,
             ConfinedDir::Below(directory) => directory,
         };
-        let (entries, truncated) = directory.into_entries(max_entries, rel)?;
+        let (raw_entries, truncated) = directory.into_entries_with_meta(max_entries, rel)?;
+        let entries = raw_entries
+            .into_iter()
+            .map(|entry| DirEntryInfo {
+                name: entry.name,
+                kind: entry.kind,
+                size_bytes: (entry.kind == EntryKind::File).then_some(entry.size_bytes),
+            })
+            .collect();
         Ok(BoundedDirListing { entries, truncated })
     }
 
@@ -221,7 +229,7 @@ impl ConfinedRoot {
     }
 
     /// Opens the directory `components`, which is the root if there are none.
-    fn open_dirs(
+    pub(crate) fn open_dirs(
         &self,
         components: &[String],
         full_path: &str,

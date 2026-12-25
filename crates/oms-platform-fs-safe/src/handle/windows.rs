@@ -16,6 +16,8 @@
 )]
 
 mod rename;
+#[cfg(test)]
+mod tests;
 
 use std::{
     ffi::c_void,
@@ -72,11 +74,11 @@ use windows_sys::{
 };
 
 use self::rename::rename;
-use super::StatInfo;
+use super::{RawDirEntry, StatInfo, windows_filetime_to_unix_secs};
 use crate::{
     error::FsSafeError,
     names::{fits_short_name, name_key},
-    root::{DirEntryInfo, EntryKind},
+    root::EntryKind,
 };
 
 /// Other programs may read, change, rename and delete what is open here, as on Unix.
@@ -234,12 +236,13 @@ impl DirHandle {
         self.open_dir("", full_path)
     }
 
-    /// Lists at most `max_entries` entries, sorted by name, and whether there are more.
-    pub(crate) fn into_entries(
+    /// Lists at most `max_entries` entries with mtime metadata, sorted by name, and whether there
+    /// are more.
+    pub(crate) fn into_entries_with_meta(
         self,
         max_entries: usize,
         full_path: &str,
-    ) -> Result<(Vec<DirEntryInfo>, bool), FsSafeError> {
+    ) -> Result<(Vec<RawDirEntry>, bool), FsSafeError> {
         let mut buffer = vec![0_u64; LISTING_BUFFER_LEN];
         let mut class = FileFullDirectoryRestartInfo;
         let mut entries = Vec::new();
@@ -433,7 +436,7 @@ impl DirHandle {
         )
     }
 
-    fn describe(&self, entry: RawEntry, full_path: &str) -> Result<DirEntryInfo, FsSafeError> {
+    fn describe(&self, entry: RawEntry, full_path: &str) -> Result<RawDirEntry, FsSafeError> {
         let is_reparse_point = entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         let (kind, size_bytes) = if is_reparse_point && entry.tag == 0 {
             // Not every file system fills in the tag.
@@ -447,10 +450,16 @@ impl DirHandle {
         } else {
             (classify(entry.attributes, entry.tag).0, entry.size_bytes)
         };
-        Ok(DirEntryInfo {
+        Ok(RawDirEntry {
             name: entry.name,
             kind,
-            size_bytes: (kind == EntryKind::File).then_some(size_bytes),
+            size_bytes: if kind == EntryKind::File {
+                size_bytes
+            } else {
+                0
+            },
+            modified_unix_secs: entry.modified_unix_secs,
+            has_exact_name: entry.has_exact_name,
         })
     }
 }
@@ -494,6 +503,7 @@ fn resolve_reparse_point(
                 kind_label: "special",
                 size_bytes: 0,
                 unix_mode: None,
+                modified_unix_secs: None,
             };
             return Ok((entry, other));
         }
@@ -530,6 +540,7 @@ fn stat_info(
         kind_label,
         size_bytes,
         unix_mode: None,
+        modified_unix_secs: None,
     })
 }
 
@@ -679,10 +690,12 @@ fn volume_has_streams(handle: &OwnedHandle) -> io::Result<bool> {
 /// One record of a directory listing.
 struct RawEntry {
     name: String,
+    has_exact_name: bool,
     attributes: u32,
     /// The reparse tag, which Windows returns in place of the size of the extended attributes.
     tag: u32,
     size_bytes: u64,
+    modified_unix_secs: Option<u64>,
 }
 
 impl RawEntry {
@@ -691,11 +704,18 @@ impl RawEntry {
         let size = record
             .get(offset_of!(FILE_FULL_DIR_INFO, EndOfFile)..)?
             .first_chunk()?;
+        let write_time = record
+            .get(offset_of!(FILE_FULL_DIR_INFO, LastWriteTime)..)?
+            .first_chunk()?;
+        let units = read_units(record, offset_of!(FILE_FULL_DIR_INFO, FileName), length)?;
+        let name = String::from_utf16_lossy(&units);
         Some(Self {
-            name: read_name(record, offset_of!(FILE_FULL_DIR_INFO, FileName), length)?,
+            has_exact_name: name.encode_utf16().eq(units),
+            name,
             attributes: read_u32(record, offset_of!(FILE_FULL_DIR_INFO, FileAttributes))?,
             tag: read_u32(record, offset_of!(FILE_FULL_DIR_INFO, EaSize))?,
             size_bytes: u64::from_ne_bytes(*size),
+            modified_unix_secs: windows_filetime_to_unix_secs(i64::from_ne_bytes(*write_time)),
         })
     }
 }
@@ -736,10 +756,15 @@ fn read_u32(record: &[u8], offset: usize) -> Option<u32> {
 /// A name of `length` bytes. As on Unix, a part that is not Unicode is replaced: such a name can
 /// be seen but not opened.
 fn read_name(record: &[u8], offset: usize, length: u32) -> Option<String> {
+    Some(String::from_utf16_lossy(&read_units(
+        record, offset, length,
+    )?))
+}
+
+fn read_units(record: &[u8], offset: usize, length: u32) -> Option<Vec<u16>> {
     let bytes = record.get(offset..)?.get(..usize::try_from(length).ok()?)?;
     let (units, _) = bytes.as_chunks();
-    let units: Vec<u16> = units.iter().map(|unit| u16::from_ne_bytes(*unit)).collect();
-    Some(String::from_utf16_lossy(&units))
+    Some(units.iter().map(|unit| u16::from_ne_bytes(*unit)).collect())
 }
 
 fn malformed(full_path: &str) -> FsSafeError {
@@ -912,61 +937,5 @@ fn map_error(error: io::Error, path: &str, context: &str) -> FsSafeError {
             context: format!("{context} '{path}'"),
             source: error,
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use windows_sys::Win32::System::SystemServices::{
-        IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_6, IO_REPARSE_TAG_DEDUP,
-        IO_REPARSE_TAG_GLOBAL_REPARSE, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_ONEDRIVE,
-        IO_REPARSE_TAG_SYMLINK,
-    };
-
-    use super::*;
-
-    #[test]
-    fn only_reparse_points_that_stand_for_another_file_are_links() {
-        const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xa000_001d;
-        let link = FILE_ATTRIBUTE_REPARSE_POINT;
-        for tag in [
-            IO_REPARSE_TAG_SYMLINK,
-            IO_REPARSE_TAG_MOUNT_POINT,
-            IO_REPARSE_TAG_LX_SYMLINK,
-            IO_REPARSE_TAG_GLOBAL_REPARSE,
-        ] {
-            for attributes in [link, link | FILE_ATTRIBUTE_DIRECTORY] {
-                assert_eq!(classify(attributes, tag).0, EntryKind::Symlink, "{tag:x}");
-            }
-        }
-        for tag in [
-            IO_REPARSE_TAG_CLOUD,
-            IO_REPARSE_TAG_CLOUD_6,
-            IO_REPARSE_TAG_ONEDRIVE,
-            IO_REPARSE_TAG_DEDUP,
-        ] {
-            assert_eq!(classify(link, tag).0, EntryKind::File, "{tag:x}");
-            assert_eq!(
-                classify(link | FILE_ATTRIBUTE_DIRECTORY, tag).0,
-                EntryKind::Directory,
-                "{tag:x}"
-            );
-        }
-        for tag in [IO_REPARSE_TAG_AF_UNIX, IO_REPARSE_TAG_LX_FIFO] {
-            assert_eq!(classify(link, tag).0, EntryKind::Other, "{tag:x}");
-        }
-        // Without the attribute the field holds the size of the extended attributes.
-        assert_eq!(classify(0, NAME_SURROGATE).0, EntryKind::File);
-    }
-
-    #[test]
-    fn a_name_of_several_components_is_not_opened() {
-        let dir = DirHandle::open_root(&std::env::temp_dir()).unwrap();
-        for name in [r"a\b", r"..\a", "a/b", "a:b"] {
-            let error = dir
-                .open(name, STAT_ACCESS, FILE_OPEN_REPARSE_POINT)
-                .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
-        }
     }
 }

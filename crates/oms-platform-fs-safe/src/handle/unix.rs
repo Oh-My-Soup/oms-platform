@@ -18,15 +18,12 @@ use std::{
     path::Path,
 };
 
-use super::StatInfo;
 #[cfg(target_os = "linux")]
 use super::linux as system;
 #[cfg(target_os = "macos")]
 use super::macos as system;
-use crate::{
-    error::FsSafeError,
-    root::{DirEntryInfo, EntryKind},
-};
+use super::{RawDirEntry, StatInfo};
+use crate::{error::FsSafeError, root::EntryKind};
 
 /// Mode of every directory and executable file that archive extraction creates.
 const PRIVATE_DIR_MODE: libc::mode_t = 0o700;
@@ -183,12 +180,13 @@ impl DirHandle {
         })
     }
 
-    /// Lists at most `max_entries` entries, sorted by name, and whether there are more.
-    pub(crate) fn into_entries(
+    /// Lists at most `max_entries` entries with mtime metadata, sorted by name, and whether there
+    /// are more.
+    pub(crate) fn into_entries_with_meta(
         self,
         max_entries: usize,
         full_path: &str,
-    ) -> Result<(Vec<DirEntryInfo>, bool), FsSafeError> {
+    ) -> Result<(Vec<RawDirEntry>, bool), FsSafeError> {
         read_dir_fd_bounded(self.fd, max_entries, full_path)
     }
 
@@ -565,7 +563,7 @@ fn read_dir_fd_bounded(
     dir_fd: OwnedFd,
     max_entries: usize,
     path_label: &str,
-) -> Result<(Vec<DirEntryInfo>, bool), FsSafeError> {
+) -> Result<(Vec<RawDirEntry>, bool), FsSafeError> {
     let raw_fd = dir_fd.into_raw_fd();
     // SAFETY: `raw_fd` is a valid owned open directory fd. On success,
     // `fdopendir` takes ownership of `raw_fd`; on failure, we close it below.
@@ -622,6 +620,7 @@ fn read_dir_fd_bounded(
         }
 
         let name = OsStr::from_bytes(name_bytes).to_string_lossy().into_owned();
+        let has_exact_name = name.as_bytes() == name_bytes;
         let entry_label = if path_label.is_empty() {
             name.clone()
         } else {
@@ -632,11 +631,17 @@ fn read_dir_fd_bounded(
             Err(FsSafeError::NotFound { .. }) => continue,
             stat => stat?,
         };
-        let size_bytes = (stat.kind == EntryKind::File).then_some(stat.size_bytes);
-        entries.push(DirEntryInfo {
+        let size_bytes = if stat.kind == EntryKind::File {
+            stat.size_bytes
+        } else {
+            0
+        };
+        entries.push(RawDirEntry {
             name,
             kind: stat.kind,
             size_bytes,
+            modified_unix_secs: stat.modified_unix_secs,
+            has_exact_name,
         });
     }
 
@@ -669,6 +674,7 @@ fn classify_stat(st: &libc::stat) -> StatInfo {
         kind_label,
         size_bytes: u64::try_from(st.st_size).unwrap_or(0),
         unix_mode,
+        modified_unix_secs: u64::try_from(st.st_mtime).ok(),
     }
 }
 
