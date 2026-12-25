@@ -101,6 +101,14 @@ fn links_are_refused() {
     }
     assert!(private::create_dir_all(&link).is_err());
     assert!(private::create_trusted_dir(&link).is_err());
+    assert_eq!(
+        private::check_owner_only(&link).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        private::check_private(&link).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
     assert!(private::restrict_existing(&link).is_err());
     assert!(private::replace_file(&link, b"content").is_err());
     assert!(private::replace_file(&link.join("file"), b"content").is_err());

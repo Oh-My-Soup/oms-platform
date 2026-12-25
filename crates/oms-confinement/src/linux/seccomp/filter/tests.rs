@@ -560,3 +560,125 @@ fn process_groups_are_denied_unless_the_policy_allows_them() {
     let setsid = u32::try_from(libc::SYS_setsid).unwrap();
     assert_eq!(eval_native(&allowed, setsid, [0; 6]), RET_EPERM);
 }
+
+#[test]
+fn sysv_ipc_syscalls_are_denied() {
+    let sysv_ipc = [
+        libc::SYS_shmget,
+        libc::SYS_shmat,
+        libc::SYS_shmctl,
+        libc::SYS_shmdt,
+        libc::SYS_semget,
+        libc::SYS_semop,
+        libc::SYS_semctl,
+        libc::SYS_semtimedop,
+        libc::SYS_msgget,
+        libc::SYS_msgsnd,
+        libc::SYS_msgrcv,
+        libc::SYS_msgctl,
+    ];
+    for (allow_network, allow_subprocess) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let filter = build(allow_network, allow_subprocess);
+        for nr in sysv_ipc {
+            let nr = u32::try_from(nr).unwrap();
+            assert_eq!(
+                eval_native(&filter, nr, [0; 6]),
+                RET_EPERM,
+                "SysV IPC syscall {nr} must be denied (allow_network={allow_network}, allow_subprocess={allow_subprocess})"
+            );
+        }
+    }
+}
+
+#[test]
+fn scheduling_and_priority_syscalls_are_limited_to_calling_process() {
+    let pid_arg0 = [
+        libc::SYS_sched_setparam,
+        libc::SYS_sched_setscheduler,
+        libc::SYS_sched_setaffinity,
+        libc::SYS_sched_setattr,
+    ];
+    for (allow_network, allow_subprocess) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let filter = build(allow_network, allow_subprocess);
+        for nr in pid_arg0 {
+            let nr = u32::try_from(nr).unwrap();
+            for (pid, expected) in [
+                (0, SECCOMP_RET_ALLOW),
+                (1234, RET_EPERM),
+                (1 << 32, RET_EPERM),
+                (u64::MAX, RET_EPERM),
+            ] {
+                assert_eq!(
+                    eval_native(&filter, nr, [pid, 0, 0, 0, 0, 0]),
+                    expected,
+                    "syscall {nr} pid={pid:#x}"
+                );
+            }
+        }
+
+        let setpriority = u32::try_from(libc::SYS_setpriority).unwrap();
+        for (which, who, expected) in [
+            (u64::from(libc::PRIO_PROCESS), 0, SECCOMP_RET_ALLOW),
+            (u64::from(libc::PRIO_PROCESS), 1234, RET_EPERM),
+            (u64::from(libc::PRIO_PROCESS), 1 << 32, RET_EPERM),
+            ((1 << 32) | u64::from(libc::PRIO_PROCESS), 0, RET_EPERM),
+            (u64::from(libc::PRIO_PGRP), 0, RET_EPERM),
+            (u64::from(libc::PRIO_USER), 0, RET_EPERM),
+        ] {
+            assert_eq!(
+                eval_native(&filter, setpriority, [which, who, 0, 0, 0, 0]),
+                expected,
+                "setpriority which={which:#x} who={who:#x}"
+            );
+        }
+
+        let ioprio_set = u32::try_from(libc::SYS_ioprio_set).unwrap();
+        for (which, who, expected) in [
+            (1, 0, SECCOMP_RET_ALLOW),
+            (1, 1234, RET_EPERM),
+            (1, 1 << 32, RET_EPERM),
+            ((1 << 32) | 1, 0, RET_EPERM),
+            (2, 0, RET_EPERM),
+            (3, 0, RET_EPERM),
+        ] {
+            assert_eq!(
+                eval_native(&filter, ioprio_set, [which, who, 0, 0, 0, 0]),
+                expected,
+                "ioprio_set which={which:#x} who={who:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_builds_across_all_policy_and_abi_combinations() {
+    for abi in [1, 2, 3, 5, 6] {
+        for allow_network in [false, true] {
+            for allow_subprocess in [false, true] {
+                for allow_process_groups in [false, true] {
+                    for allow_unix_sockets in [false, true] {
+                        for read_only in [false, true] {
+                            let mut policy = ConfinementPolicy::new("/bin/true", "all-combos")
+                                .with_allow_network(allow_network)
+                                .with_allow_subprocess(allow_subprocess)
+                                .with_allow_process_groups(allow_process_groups)
+                                .with_allow_unix_sockets(allow_unix_sockets);
+                            if !read_only {
+                                policy = policy.with_read_write_path("/tmp");
+                            }
+                            let filter = PreparedSeccomp::build(&policy, abi).unwrap();
+                            assert_eq!(
+                                eval_bpf(&filter.insns, 0x4000_0003, 1, [0; 6]),
+                                SECCOMP_RET_KILL_PROCESS
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

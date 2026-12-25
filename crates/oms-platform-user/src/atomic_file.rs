@@ -87,10 +87,14 @@ fn publish(mut file: File, temp_path: &Path, target: &Path, content: &[u8]) -> i
 /// Fails if `path` is a symlink or, on Windows, a junction.
 pub(crate) fn refuse_link(path: &Path) -> io::Result<()> {
     if path.is_symlink() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("`{}` is a symlink", path.display()),
-        ));
+        return Err(symlink_refused(path));
     }
     Ok(())
+}
+
+pub(crate) fn symlink_refused(path: &Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidInput,
+        format!("`{}` is a symlink", path.display()),
+    )
 }

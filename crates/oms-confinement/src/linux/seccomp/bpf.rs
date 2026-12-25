@@ -28,10 +28,14 @@ pub(crate) struct SockFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Label {
+    ArchOk,
     SkipClone,
     SkipSocketpair,
     SkipPrctl,
-    SkipPrlimit,
+    CheckArg0Zero,
+    CheckSetpriority,
+    CheckIoprioSet,
+    CheckArg1Zero,
     SkipSocket,
     SkipIoctl,
     SkipOpen,

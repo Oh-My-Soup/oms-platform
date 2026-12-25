@@ -51,6 +51,16 @@ impl Tree {
         self.job.terminate()
     }
 
+    /// The job object already terminated every descendant; no post-reap verification is needed.
+    #[expect(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "same signature as on Linux, where session teardown re-checks after leader reap"
+    )]
+    pub(super) fn finish_kill_after_reap(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Let the processes outlive this program.
     pub(super) fn release(&self) -> io::Result<()> {
         self.job.keep_running_after_close()

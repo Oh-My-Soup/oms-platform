@@ -1,9 +1,9 @@
 //! Children that are the root of their own process tree, and the kill of that whole tree.
 
+#[cfg(target_os = "linux")]
+mod linux_session;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "linux")]
-mod session;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -74,6 +74,19 @@ pub fn process_is_running(pid: u32) -> bool {
     is_running(pid)
 }
 
+/// How far teardown of a [`ProcessTree`] has progressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillState {
+    /// Neither the tree kill nor post-reap verification has succeeded yet.
+    NotKilled,
+    /// The tree was killed while the leader was still live; post-reap verification has not yet
+    /// succeeded.
+    KilledUnchecked,
+    /// The tree was killed after the leader was reaped, or post-reap verification succeeded after
+    /// the leader was reaped.
+    Checked,
+}
+
 /// A running child with everything it starts: a process group on Unix, a job object on Windows.
 ///
 /// Its methods and its drop kill the whole tree, but only while the child itself, the leader, was
@@ -85,7 +98,7 @@ pub fn process_is_running(pid: u32) -> bool {
 pub struct ProcessTree {
     leader: Leader,
     tree: Tree,
-    killed: bool,
+    kill_state: KillState,
     detached: bool,
 }
 
@@ -109,7 +122,7 @@ impl ProcessTree {
         Self {
             leader,
             tree,
-            killed: false,
+            kill_state: KillState::NotKilled,
             detached: false,
         }
     }
@@ -150,25 +163,46 @@ impl ProcessTree {
 
     /// Kill the whole tree without waiting for the leader.
     ///
-    /// Does nothing after the leader was waited for: on Unix its number could then belong to
-    /// another process group.
+    /// Does nothing if the leader was waited for before any kill started: on Unix its number could
+    /// then belong to another process group. If a kill started while the leader was live and the
+    /// leader has since been reaped, runs any remaining post-reap verification.
     pub fn start_kill(&mut self) -> io::Result<()> {
-        if self.leader.id().is_none() {
+        if self.leader.id().is_none() && self.kill_state != KillState::KilledUnchecked {
             return Ok(());
         }
         self.start_kill_even_if_reaped()
     }
 
-    /// Kill the whole tree once, even if the leader was already waited for, and the leader itself
+    /// Kill the whole tree, even if the leader was already waited for, and the leader itself
     /// if it was not.
     ///
     /// After the reap, a Unix kernel keeps the group number only as long as a process of the group
-    /// is alive, so this is for trees that must not leave anything behind.
+    /// is alive, so this is for trees that must not leave anything behind. If the initial kill ran
+    /// while the leader was live, calling this again once the leader is reaped runs post-reap
+    /// verification and only marks teardown complete once that check succeeds.
     pub(crate) fn start_kill_even_if_reaped(&mut self) -> io::Result<()> {
+        self.start_kill_even_if_reaped_with(Tree::finish_kill_after_reap)
+    }
+
+    fn start_kill_even_if_reaped_with(
+        &mut self,
+        finish_after_reap: impl FnOnce(&Tree) -> io::Result<()>,
+    ) -> io::Result<()> {
         let leader_reaped = self.leader.id().is_none();
-        if !self.killed {
-            self.tree.kill(leader_reaped)?;
-            self.killed = true;
+        match (self.kill_state, leader_reaped) {
+            (KillState::NotKilled, false) => {
+                self.tree.kill(false)?;
+                self.kill_state = KillState::KilledUnchecked;
+            }
+            (KillState::NotKilled, true) => {
+                self.tree.kill(true)?;
+                self.kill_state = KillState::Checked;
+            }
+            (KillState::KilledUnchecked, true) => {
+                finish_after_reap(&self.tree)?;
+                self.kill_state = KillState::Checked;
+            }
+            (KillState::KilledUnchecked, false) | (KillState::Checked, _) => {}
         }
         if leader_reaped {
             return Ok(());
@@ -181,10 +215,31 @@ impl ProcessTree {
     ///
     /// # Errors
     ///
-    /// Returns without waiting if the kill failed.
+    /// Returns without waiting if the initial kill failed, or returns any post-reap cleanup error
+    /// (leaving teardown unchecked so a subsequent call or `Drop` retries it).
     pub async fn kill(&mut self) -> io::Result<ExitStatus> {
         self.start_kill()?;
-        self.wait().await
+        let status = self.wait().await?;
+        self.start_kill()?;
+        Ok(status)
+    }
+
+    /// Kill the whole tree (even if the leader was already reaped) and wait for the leader.
+    ///
+    /// On Linux, when the initial kill ran while the leader was still live, runs a post-reap
+    /// session verification pass once `wait()` has reaped the leader so `fcntl(F_SETOWN)` can
+    /// confirm no relay-forking descendant survived. If that verification fails, teardown remains
+    /// unchecked so calling this again (for example via `RevocableChildren::revoke`) or dropping
+    /// the child retries the check.
+    ///
+    /// # Errors
+    ///
+    /// Returns without waiting if the initial kill failed, or returns any post-reap cleanup error.
+    pub(crate) async fn kill_even_if_reaped(&mut self) -> io::Result<ExitStatus> {
+        self.start_kill_even_if_reaped()?;
+        let status = self.wait().await?;
+        self.start_kill_even_if_reaped()?;
+        Ok(status)
     }
 
     /// Give the tree up without killing it. The leader and everything it started keep running,
@@ -215,10 +270,161 @@ impl Drop for ProcessTree {
         if self.detached {
             return;
         }
-        if self.leader.id().is_some() {
+        if self.leader.id().is_some() || self.kill_state == KillState::KilledUnchecked {
             let _ = self.start_kill();
-        } else if !self.killed {
+        } else if self.kill_state == KillState::NotKilled {
             let _ = self.tree.release();
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{fs, process::Stdio, time::Duration};
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    use super::*;
+
+    async fn spawn_reaped_session_with_live_member() -> io::Result<(Leader, u32, u32, ChildStdout)>
+    {
+        let mut command = Command::new("setsid");
+        command
+            .args([
+                "/bin/sh",
+                "-c",
+                "exec 3>&1; /bin/sleep 30 </dev/null >&3 2>/dev/null & echo $!; exit 0",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut leader = command.spawn()?;
+        let leader_pid = leader
+            .id()
+            .ok_or_else(|| io::Error::other("spawned setsid leader had no pid"))?;
+        let mut stdout = leader
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing leader stdout pipe"))?;
+
+        let mut pid_line = String::new();
+        {
+            let mut reader = BufReader::new(&mut stdout);
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut pid_line))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reading member pid"))??;
+        }
+        let member_pid: u32 = pid_line
+            .trim()
+            .parse()
+            .map_err(|err| io::Error::other(format!("invalid member pid `{pid_line}`: {err}")))?;
+
+        let status = tokio::time::timeout(Duration::from_secs(5), leader.wait())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "waiting for session leader"))??;
+        assert!(status.success(), "session leader failed: {status}");
+        assert_eq!(leader.id(), None, "session leader must be reaped");
+        assert!(
+            is_running(member_pid),
+            "surviving session member {member_pid} should still be running"
+        );
+        let member_stat = fs::read(format!("/proc/{member_pid}/stat"))
+            .ok()
+            .and_then(|bytes| linux_session::parse_stat(&bytes))
+            .ok_or_else(|| io::Error::other("failed to read member /proc stat"))?;
+        assert_eq!(
+            member_stat.session, leader_pid,
+            "member {member_pid} must belong to reaped leader session {leader_pid}"
+        );
+        Ok((leader, leader_pid, member_pid, stdout))
+    }
+
+    #[tokio::test]
+    async fn kill_even_if_reaped_checks_and_retries_after_failed_post_reap_check() -> io::Result<()>
+    {
+        let (leader, leader_pid, member_pid, mut stdout) =
+            spawn_reaped_session_with_live_member().await?;
+        let mut tree = ProcessTree {
+            leader,
+            tree: Tree::session(leader_pid),
+            kill_state: KillState::KilledUnchecked,
+            detached: false,
+        };
+
+        // Simulate a transient post-reap verification failure (such as EMFILE): teardown must stay
+        // in `KilledUnchecked` so the caller can retry.
+        let err = match tree
+            .start_kill_even_if_reaped_with(|_| Err(io::Error::from_raw_os_error(libc::EMFILE)))
+        {
+            Ok(()) => return Err(io::Error::other("simulated post-reap failure succeeded")),
+            Err(err) => err,
+        };
+        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+        assert_eq!(tree.kill_state, KillState::KilledUnchecked);
+        assert!(
+            is_running(member_pid),
+            "surviving member {member_pid} should still be alive before retry"
+        );
+
+        // Retrying `kill_even_if_reaped` runs the real post-reap verification, kills the surviving
+        // session member, and transitions to `Checked`.
+        let status = tree.kill_even_if_reaped().await?;
+        assert!(status.success());
+        assert_eq!(tree.kill_state, KillState::Checked);
+
+        let mut remaining = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_to_end(&mut remaining))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "stdout did not reach EOF; surviving session member outlived post-reap check",
+                )
+            })??;
+        assert!(
+            !is_running(member_pid),
+            "surviving session member {member_pid} outlived post-reap check"
+        );
+
+        // Subsequent calls in `Checked` state are idempotent no-ops.
+        let second = tree.kill_even_if_reaped().await?;
+        assert_eq!(second, status);
+        assert_eq!(tree.kill_state, KillState::Checked);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_kill_then_wait_runs_post_reap_check_on_later_kill_even_if_reaped()
+    -> io::Result<()> {
+        let mut command = Command::new("setsid");
+        command
+            .args(["/bin/sleep", "30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let leader = command.spawn()?;
+        let leader_pid = leader
+            .id()
+            .ok_or_else(|| io::Error::other("spawned setsid sleeper had no pid"))?;
+        let mut tree = ProcessTree::new(leader, Tree::session(leader_pid));
+
+        tree.start_kill_even_if_reaped()?;
+        assert_eq!(tree.kill_state, KillState::KilledUnchecked);
+
+        let status = tokio::time::timeout(Duration::from_secs(5), tree.wait())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "waiting for killed leader"))??;
+        assert!(!status.success());
+        assert_eq!(tree.id(), None);
+        assert_eq!(
+            tree.kill_state,
+            KillState::KilledUnchecked,
+            "wait() alone must leave teardown unchecked until post-reap verification runs"
+        );
+
+        let second = tree.kill_even_if_reaped().await?;
+        assert_eq!(second, status);
+        assert_eq!(tree.kill_state, KillState::Checked);
+        Ok(())
     }
 }

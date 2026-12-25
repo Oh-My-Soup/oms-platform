@@ -92,9 +92,10 @@ pub fn restrict_existing(path: &Path) -> io::Result<()> {
 /// Checks that other users cannot have changed a file or directory: it belongs to the current user,
 /// and not everyone can write to it. The error says which of the two failed.
 ///
-/// Other users may be able to read it. On Unix a group with write permission is accepted. On
-/// Windows no other account may have a right to change it, except for administrators and the system
-/// account, which can take over every file anyway.
+/// Fails if the path is a symlink or, on Windows, a junction, because the target can have other
+/// permissions. Other users may be able to read it. On Unix a group with write permission is
+/// accepted. On Windows no other account may have a right to change it, except for administrators
+/// and the system account, which can take over every file anyway.
 pub fn check_owner_only(path: &Path) -> io::Result<()> {
     system::check_owner_only(path)
 }

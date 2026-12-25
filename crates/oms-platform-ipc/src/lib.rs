@@ -36,11 +36,12 @@ impl LocalListener {
     /// Listens at `path`.
     ///
     /// The parent directory is created if it is missing, and must not be a symlink. Fails if
-    /// `path` exists and is not a socket.
+    /// `path` exists and is not a socket, or with [`io::ErrorKind::AddrInUse`] while another
+    /// listener is active at `path`.
     ///
-    /// On Unix the parent directory is made private, also if it existed, and an old socket at
-    /// `path` is replaced. On Windows nothing is created at `path`. It only gives the pipe its
-    /// name, and binding fails while another process listens there.
+    /// On Unix the parent directory is made private, also if it existed, and a stale socket left
+    /// behind by an ended listener is replaced. On Windows nothing is created at `path`; it only
+    /// gives the pipe its name.
     ///
     /// Must be called inside a Tokio runtime with I/O enabled.
     pub fn bind(path: &Path) -> io::Result<Self> {

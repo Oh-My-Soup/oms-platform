@@ -25,5 +25,8 @@ windows-sys = { workspace = true, features = [
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true
