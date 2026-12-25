@@ -35,7 +35,7 @@ const DEFAULT_PID_MAX: u32 = 4_194_304;
 pub(super) struct ProcessStat {
     pub(super) dead: bool,
     pgrp: u32,
-    session: u32,
+    pub(super) session: u32,
     /// Start time in clock ticks. Together with the pid it names one process.
     start_time: u64,
 }
@@ -50,9 +50,11 @@ pub(super) struct ProcessStat {
 /// enumeration. After a `/proc` pass finds no unsignalled live member, a fast `getsid` sweep over
 /// newly allocated PIDs catches relay-forking chains whose members exit before `/proc/<pid>/stat`
 /// can be opened. Once `leader_reaped` is set, `fcntl(F_SETOWN)` verifies whether the kernel still
-/// holds `leader_pid` for any member; if the session still exists without any already-signalled
-/// member visible in `/proc`, cleanup keeps sweeping until the session empties or fails with an
-/// error on timeout.
+/// holds `leader_pid` for any member; cleanup only stops with a still-existing session when the
+/// pass saw an already-signalled member or dead (zombie) members that had already been observed in
+/// an earlier pass (so newly appearing zombies from an active forking chain keep cleanup running,
+/// while a persistent unreaped orphan zombie does not block termination). Otherwise it keeps
+/// sweeping until the session empties or fails with an error on timeout.
 ///
 /// # Errors
 ///
@@ -80,6 +82,7 @@ fn kill_session_with(
     let pid_max = read_pid_max();
     let mut signalled = HashSet::new();
     let mut signalled_pids = HashSet::new();
+    let mut seen_dead = HashSet::new();
     let mut first_error = None;
 
     // A process that already received `SIGKILL` cannot fork anymore, even if it stays stuck in
@@ -91,6 +94,7 @@ fn kill_session_with(
         let pass_start_last_pid = read_last_pid();
 
         let mut found_unsignalled = false;
+        let mut found_new_dead = false;
         let mut saw_dead_or_signalled_member = false;
         let mut dead_pids = HashSet::new();
 
@@ -122,8 +126,12 @@ fn kill_session_with(
             }
             if stat.dead {
                 dead_pids.insert(pid);
-                // Any dead (zombie) member already explains why the kernel still holds the
-                // session ID, even if it exited before we started signalling.
+                if seen_dead.insert((pid, stat.start_time)) {
+                    found_new_dead = true;
+                }
+                // A persistent dead (zombie) member explains why the kernel still holds the
+                // session ID, whereas a newly observed zombie may belong to an active forking
+                // chain and requires another confirmation pass.
                 saw_dead_or_signalled_member = true;
                 continue;
             }
@@ -197,7 +205,7 @@ fn kill_session_with(
         }
         match session_still_exists(leader_pid) {
             Ok(false) => break,
-            Ok(true) if saw_dead_or_signalled_member => break,
+            Ok(true) if saw_dead_or_signalled_member && !found_new_dead => break,
             Ok(true) => {
                 if started.elapsed() >= timeout {
                     return Err(first_error.unwrap_or_else(session_timeout_error));
