@@ -90,8 +90,9 @@ impl ConfinedChild {
     /// Immediately kill the child's whole process tree without awaiting reap.
     ///
     /// The tree is killed even if the leader process was already reaped via `wait()` /
-    /// `try_wait()`, so orphaned grandchildren are still killed. A tree that was killed before is
-    /// not killed again.
+    /// `try_wait()`, so orphaned grandchildren are still killed. If the initial kill ran while the
+    /// leader was still live, calling this again once the leader is reaped runs post-reap
+    /// verification; once verification succeeds, further calls are no-ops.
     pub fn start_kill_tree(&mut self) -> io::Result<()> {
         self.tree.start_kill_even_if_reaped()
     }
