@@ -332,20 +332,25 @@ fn pty_spawns_cmd_on_windows_conpty_and_reads_output_to_eof() {
 #[cfg(windows)]
 #[test]
 fn pty_cloned_reader_observes_eof_after_master_drop_without_deadlock() {
+    const STATUS_CONTROL_C_EXIT: i32 = -1_073_741_510;
+
+    // 1. Split reader + writer pattern: keeping a cloned writer open keeps the ConPTY input pipe
+    //    alive across `drop(master)` so the child runs to clean exit `0` while the cloned reader
+    //    observes the full output and clean EOF without deadlocking.
     let pair = open_pty(PtySize::default()).unwrap();
     let (master, slave) = pair.into_parts();
     let mut reader = master.try_clone_reader().unwrap();
+    let writer = master.try_clone_writer().unwrap();
 
     let mut command = PtyCommand::new(windows_cmd_exe_path());
     command.args(["/C", "echo oms-conpty-clone-ok"]);
 
     let mut child = slave.spawn(&command).unwrap();
-    // Dropping `master` while `reader` still holds the output pipe open must not deadlock or
-    // prevent `reader` from observing the child's output and clean EOF.
     drop(master);
 
     let mut output = Vec::new();
     reader.read_to_end(&mut output).unwrap();
+    drop(writer);
 
     let status = child.wait().unwrap();
     assert!(status.success(), "unexpected status: {status:?}");
@@ -353,6 +358,29 @@ fn pty_cloned_reader_observes_eof_after_master_drop_without_deadlock() {
     assert!(
         text.contains("oms-conpty-clone-ok"),
         "expected cloned reader output before EOF, got {text:?}"
+    );
+
+    // 2. Reader-only master drop: dropping `master` without a cloned writer closes the ConPTY
+    //    input pipe (which causes `conhost.exe` to deliver `CTRL_CLOSE_EVENT` / exit code
+    //    `0xC000013A` = `-1073741510` if the child is still running). Neither `drop(master)` nor
+    //    `reader.read_to_end` may deadlock while `reader` still holds the output pipe open.
+    let pair2 = open_pty(PtySize::default()).unwrap();
+    let (master2, slave2) = pair2.into_parts();
+    let mut reader2 = master2.try_clone_reader().unwrap();
+
+    let mut command2 = PtyCommand::new(windows_cmd_exe_path());
+    command2.args(["/C", "echo oms-conpty-drop-ok"]);
+
+    let mut child2 = slave2.spawn(&command2).unwrap();
+    drop(master2);
+
+    let mut output2 = Vec::new();
+    reader2.read_to_end(&mut output2).unwrap();
+
+    let status2 = child2.wait().unwrap();
+    assert!(
+        status2.success() || status2.code() == Some(STATUS_CONTROL_C_EXIT),
+        "expected clean exit or STATUS_CONTROL_C_EXIT after master input close, got {status2:?}"
     );
 }
 
