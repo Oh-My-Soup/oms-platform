@@ -339,3 +339,84 @@ fn macos_security_backend_fails_closed_on_stderr_and_unpersisted_interactive_wri
         Err(VaultError::KeychainBackend { .. })
     ));
 }
+
+#[test]
+fn linux_secret_tool_delete_clears_corrupted_entries_and_surfaces_backend_errors() {
+    let _guard = lock_script_exec();
+    let dir = TempDir::new().unwrap();
+    let data_file = dir.path().join("stored.raw");
+    let argv_log = dir.path().join("argv.log");
+    let script = dir.path().join("fake-secret-tool-corrupt");
+    write_script(
+        &script,
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$1\" in\n\
+               lookup)\n\
+                 if [ -f '{}' ]; then\n\
+                   cat '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n\
+                 ;;\n\
+               clear)\n\
+                 rm -f '{}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 exit 2\n\
+                 ;;\n\
+             esac\n",
+            argv_log.display(),
+            data_file.display(),
+            data_file.display(),
+            data_file.display(),
+        ),
+        0o700,
+    )
+    .unwrap();
+
+    let backend = LinuxSecretToolBackend { executable: script };
+
+    // Both non-hex ASCII and non-UTF-8 corrupted entries fail `load_key` with InvalidKeyMaterial,
+    // yet `delete_key` must still clear them via `secret-tool clear` and return Ok(true).
+    for payload in [b"corrupt".as_slice(), &[0xff, 0xfe, 0x00, 0x80]] {
+        fs::write(&data_file, payload).unwrap();
+        assert!(matches!(
+            backend.load_key("oms.auth", "default"),
+            Err(VaultError::InvalidKeyMaterial { .. })
+        ));
+        assert!(backend.delete_key("oms.auth", "default").unwrap());
+        assert!(!data_file.exists());
+        assert_eq!(backend.load_key("oms.auth", "default").unwrap(), None);
+        assert!(!backend.delete_key("oms.auth", "default").unwrap());
+    }
+    let logged = fs::read_to_string(&argv_log).unwrap();
+    assert!(logged.contains("clear -- oms-service oms.auth oms-account default"));
+
+    // A real D-Bus/backend error during lookup must still fail closed without calling clear.
+    let failing_log = dir.path().join("failing-argv.log");
+    let failing_script = dir.path().join("fake-secret-tool-error");
+    write_script(
+        &failing_script,
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             echo 'secret-tool: cannot unlock keyring' >&2\n\
+             exit 1\n",
+            failing_log.display(),
+        ),
+        0o700,
+    )
+    .unwrap();
+    let failing_backend = LinuxSecretToolBackend {
+        executable: failing_script,
+    };
+    assert!(matches!(
+        failing_backend.delete_key("oms.auth", "default"),
+        Err(VaultError::KeychainBackend { .. })
+    ));
+    let failing_logged = fs::read_to_string(&failing_log).unwrap();
+    assert!(!failing_logged.contains("clear"));
+}

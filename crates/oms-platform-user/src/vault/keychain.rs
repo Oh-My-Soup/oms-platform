@@ -498,12 +498,43 @@ impl LinuxSecretToolBackend {
         Ok(())
     }
 
+    fn entry_exists(&self, service: &str, account: &str) -> Result<bool, VaultError> {
+        let mut output = Command::new(&self.executable)
+            .args([
+                "lookup",
+                "--",
+                "oms-service",
+                service,
+                "oms-account",
+                account,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|source| VaultError::Io {
+                context: "invoke secret-tool lookup",
+                source,
+            })?;
+        let has_stderr = has_non_whitespace(&output.stderr);
+        output.stderr.zeroize();
+        if output.status.success() {
+            return Ok(true);
+        }
+        if output.status.code() == Some(1) && !has_stderr {
+            return Ok(false);
+        }
+        Err(VaultError::KeychainBackend {
+            backend: "secret-tool",
+            reason: format!("lookup exited with status {}", output.status),
+        })
+    }
+
     fn delete_key(&self, service: &str, account: &str) -> Result<bool, VaultError> {
         validate_identifier("service", service)?;
         validate_identifier("account", account)?;
 
-        let existed = self.load_key(service, account)?.is_some();
-        if !existed {
+        if !self.entry_exists(service, account)? {
             return Ok(false);
         }
         let status = Command::new(&self.executable)
