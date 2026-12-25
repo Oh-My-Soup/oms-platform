@@ -8,8 +8,9 @@ Shared crates for [OMS](https://github.com/Oh-My-Soup/oms-next) on Linux, macOS 
 | --- | --- | --- |
 | `oms-platform-fs-safe` | Reads, writes, renames and removes files and lists directories below one open root directory, extracts `.tar.gz` archives into one, and checks that a path stays inside a workspace | `oms-store`, `oms-runtime` and `oms-security-runtime` in [oms-engine](https://github.com/Oh-My-Soup/oms-engine), `oms-tool-board`, `oms-tool-lsp`, `oms-tool-dap`, and the tests in [oms-tool-files](https://github.com/Oh-My-Soup/oms-tool-files) |
 | `oms-confinement` | Runs a program in the sandbox of the operating system, or only with a clean environment, captures its output up to a limit, and stops everything it started | `oms-runtime` and `oms-store` in `oms-engine`, and the tool repos |
-| `oms-platform-user` | Finds the folders of the current user, creates private files and directories, replaces files in one step, and waits for the signal that ends a program | `oms-next`, the crates in `oms-engine` that store data, and `oms-platform-ipc` |
+| `oms-platform-user` | Finds the folders of the current user, creates private files and directories, stores 256-bit master keys in the OS keychain or hardened private-file vault, replaces files in one step, prepares and hardens private SQLite files, and waits for the signal that ends a program | `oms-next`, `oms-auth`, the crates in `oms-engine` that store data, and `oms-platform-ipc` |
 | `oms-platform-ipc` | Connects programs of the same user through a Unix socket or a Windows named pipe | `oms-daemon` in `oms-engine` |
+| `oms-platform-pty` | Allocates cross-platform pseudoterminals (POSIX PTY on Unix and ConPTY on Windows), resizes sessions, and spawns child processes with explicit environment scrubbing | `oms-tool-shell` |
 
 `oms-platform-fs-safe` rejects links and paths that leave the root. Archives are checked in full before any file is written.
 

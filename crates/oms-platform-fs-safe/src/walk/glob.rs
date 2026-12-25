@@ -18,6 +18,72 @@ const MAX_BRACE_DEPTH: usize = 16;
 /// Maximum number of NFA states permitted for a compiled glob pattern.
 const MAX_NFA_STATES: usize = 8192;
 
+/// Deterministic step budget for glob rule evaluations and NFA transitions across a single
+/// confined walk (`CS-37`).
+///
+/// Plain literals and simple single-wildcard prefix/suffix rules (`bin`, `*.suo`, `~$*`, etc.)
+/// execute via direct string comparisons costing 1 step each rather than NFA simulation, so large
+/// real-world repositories with 200+ `.gitignore` rules complete well within this budget while
+/// pathological multi-wildcard NFA patterns still terminate deterministically.
+pub const MAX_GLOB_MATCH_STEPS: usize = 50_000_000;
+
+/// Returned when a glob match exhausts the walk's deterministic [`MatchBudget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MatchBudgetExceeded;
+
+/// Deterministic remaining transition-step budget shared across all glob matches in a walk.
+#[derive(Debug)]
+pub(crate) struct MatchBudget {
+    remaining: usize,
+}
+
+impl MatchBudget {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    #[inline]
+    pub(crate) fn consume(&mut self, steps: usize) -> Result<(), MatchBudgetExceeded> {
+        if steps > self.remaining {
+            self.remaining = 0;
+            return Err(MatchBudgetExceeded);
+        }
+        self.remaining = self.remaining.saturating_sub(steps);
+        Ok(())
+    }
+}
+
+/// Reusable scratch buffers for Thompson NFA glob matching, allocated once per walk.
+#[derive(Debug, Default)]
+pub(crate) struct GlobScratch {
+    visited: Vec<u32>,
+    generation: u32,
+    current: Vec<usize>,
+    next: Vec<usize>,
+    work_stack: Vec<usize>,
+}
+
+impl GlobScratch {
+    fn prepare(&mut self, num_states: usize) -> u32 {
+        if self.visited.len() < num_states {
+            self.visited.resize(num_states, 0);
+        }
+        self.current.clear();
+        self.next.clear();
+        self.work_stack.clear();
+        self.next_generation()
+    }
+
+    fn next_generation(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.visited.fill(0);
+            self.generation = 1;
+        }
+        self.generation
+    }
+}
+
 /// Matches `rel_path` against a glob `pattern` in guaranteed `O(|pattern| * |rel_path|)` time.
 ///
 /// Supported syntax:
@@ -202,6 +268,137 @@ impl DescendantScope {
     }
 }
 
+/// Fast-path matcher for common `.gitignore` / exclude rules (`bin`, `*.suo`, `~$*`, etc.) that
+/// executes in 1 budget step via direct string checks, falling back to [`GlobNfa`] only for
+/// character classes, brace alternations, `?`, `**`, or multi-wildcard patterns.
+#[derive(Debug, Clone)]
+enum RuleMatcher {
+    Exact(String),
+    AnyNonSlash,
+    Suffix(String),
+    Prefix(String),
+    PrefixSuffix { prefix: String, suffix: String },
+    Contains(String),
+    Nfa(GlobNfa),
+}
+
+enum FastCompile {
+    Fast(RuleMatcher),
+    NeedsNfa,
+    Invalid,
+}
+
+impl RuleMatcher {
+    fn compile(core_pattern: &str) -> Option<Self> {
+        if core_pattern.len() > MAX_GLOB_PATTERN_BYTES {
+            return None;
+        }
+        match Self::try_compile_fast(core_pattern) {
+            FastCompile::Fast(matcher) => Some(matcher),
+            FastCompile::NeedsNfa => GlobNfa::compile(core_pattern).map(Self::Nfa),
+            FastCompile::Invalid => None,
+        }
+    }
+
+    fn try_compile_fast(pattern: &str) -> FastCompile {
+        let mut chars = pattern.chars().peekable();
+        let mut segments: Vec<String> = vec![String::new()];
+        let mut has_slash = false;
+
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    let Some(escaped) = chars.next() else {
+                        return FastCompile::Invalid;
+                    };
+                    if escaped == '/' {
+                        has_slash = true;
+                    }
+                    if let Some(current) = segments.last_mut() {
+                        current.push(escaped);
+                    }
+                }
+                '*' => {
+                    if chars.peek() == Some(&'*') {
+                        return FastCompile::NeedsNfa;
+                    }
+                    segments.push(String::new());
+                }
+                '?' | '[' | '{' => return FastCompile::NeedsNfa,
+                '}' => return FastCompile::Invalid,
+                '/' => {
+                    has_slash = true;
+                    if let Some(current) = segments.last_mut() {
+                        current.push('/');
+                    }
+                }
+                literal => {
+                    if let Some(current) = segments.last_mut() {
+                        current.push(literal);
+                    }
+                }
+            }
+        }
+
+        let star_count = segments.len().saturating_sub(1);
+        if star_count == 0 {
+            return segments
+                .into_iter()
+                .next()
+                .map_or(FastCompile::Invalid, |lit| {
+                    FastCompile::Fast(Self::Exact(lit))
+                });
+        }
+        // Single `*` never crosses `/`, so multi-segment wildcard patterns fall back to NFA.
+        if has_slash {
+            return FastCompile::NeedsNfa;
+        }
+
+        match segments.as_slice() {
+            [prefix, suffix] => FastCompile::Fast(match (prefix.is_empty(), suffix.is_empty()) {
+                (true, true) => Self::AnyNonSlash,
+                (true, false) => Self::Suffix(suffix.clone()),
+                (false, true) => Self::Prefix(prefix.clone()),
+                (false, false) => Self::PrefixSuffix {
+                    prefix: prefix.clone(),
+                    suffix: suffix.clone(),
+                },
+            }),
+            [before, middle, after]
+                if before.is_empty() && !middle.is_empty() && after.is_empty() =>
+            {
+                FastCompile::Fast(Self::Contains(middle.clone()))
+            }
+            _ => FastCompile::NeedsNfa,
+        }
+    }
+
+    fn is_match_with_budget(
+        &self,
+        target: &str,
+        target_is_single_segment: bool,
+        scratch: &mut GlobScratch,
+        budget: &mut MatchBudget,
+    ) -> Result<bool, MatchBudgetExceeded> {
+        match self {
+            Self::Exact(literal) => Ok(target == literal),
+            Self::AnyNonSlash => Ok(target_is_single_segment || !target.contains('/')),
+            Self::Suffix(suffix) => Ok((target_is_single_segment || !target.contains('/'))
+                && target.ends_with(suffix.as_str())),
+            Self::Prefix(prefix) => Ok((target_is_single_segment || !target.contains('/'))
+                && target.starts_with(prefix.as_str())),
+            Self::PrefixSuffix { prefix, suffix } => Ok((target_is_single_segment
+                || !target.contains('/'))
+                && target.len() >= prefix.len().saturating_add(suffix.len())
+                && target.starts_with(prefix.as_str())
+                && target.ends_with(suffix.as_str())),
+            Self::Contains(needle) => Ok((target_is_single_segment || !target.contains('/'))
+                && target.contains(needle.as_str())),
+            Self::Nfa(nfa) => nfa.is_match_with_budget(target, scratch, budget),
+        }
+    }
+}
+
 /// Compiled rule for exclude lists and `.gitignore` matching.
 #[derive(Debug, Clone)]
 pub(crate) struct ExcludeRule {
@@ -212,7 +409,7 @@ pub(crate) struct ExcludeRule {
     /// so directory names containing `[id]`, `{a}`, `*`, or `?` cannot inject glob metacharacters).
     base_prefix: Option<String>,
     negated_descendant_scope: Option<DescendantScope>,
-    nfa: GlobNfa,
+    matcher: RuleMatcher,
 }
 
 impl ExcludeRule {
@@ -246,7 +443,7 @@ impl ExcludeRule {
             .filter(|prefix| !prefix.is_empty())
             .map(str::to_owned);
 
-        let nfa = GlobNfa::compile(core_pattern)?;
+        let matcher = RuleMatcher::compile(core_pattern)?;
         let negated_descendant_scope =
             if negated && !match_basename_only && normalized_prefix.is_none() {
                 DescendantScope::parse(core_pattern)
@@ -260,7 +457,7 @@ impl ExcludeRule {
             match_basename_only,
             base_prefix: normalized_prefix,
             negated_descendant_scope,
-            nfa,
+            matcher,
         })
     }
 
@@ -271,30 +468,41 @@ impl ExcludeRule {
             .is_some_and(|scope| scope.may_match_descendant_of(dir_rel_path))
     }
 
-    /// Returns `true` if this rule's positive pattern matches `(rel_path, basename, is_dir)`.
-    pub(crate) fn matches(&self, rel_path: &str, basename: &str, is_dir: bool) -> bool {
+    /// Returns `true` if this rule's positive pattern matches `(rel_path, basename, is_dir)`,
+    /// reusing `scratch` buffers and debiting steps against `budget`.
+    pub(crate) fn matches_with_budget(
+        &self,
+        rel_path: &str,
+        basename: &str,
+        is_dir: bool,
+        scratch: &mut GlobScratch,
+        budget: &mut MatchBudget,
+    ) -> Result<bool, MatchBudgetExceeded> {
+        budget.consume(1)?;
         if self.dir_only && !is_dir {
-            return false;
+            return Ok(false);
         }
         if rel_path.len() > MAX_PATH_BYTES {
-            return false;
+            return Ok(false);
         }
         let scoped_path = match self.base_prefix.as_deref() {
             Some(prefix) => {
                 let Some(rest) = rel_path.strip_prefix(prefix) else {
-                    return false;
+                    return Ok(false);
                 };
                 let Some(relative) = rest.strip_prefix('/') else {
-                    return false;
+                    return Ok(false);
                 };
                 relative
             }
             None => rel_path,
         };
         if self.match_basename_only {
-            self.nfa.is_match(basename)
+            self.matcher
+                .is_match_with_budget(basename, true, scratch, budget)
         } else {
-            self.nfa.is_match(scoped_path)
+            self.matcher
+                .is_match_with_budget(scoped_path, false, scratch, budget)
         }
     }
 }
@@ -350,62 +558,80 @@ impl GlobNfa {
     }
 
     fn is_match(&self, text: &str) -> bool {
+        let mut scratch = GlobScratch::default();
+        let mut budget = MatchBudget::new(MAX_GLOB_MATCH_STEPS);
+        self.is_match_with_budget(text, &mut scratch, &mut budget)
+            .unwrap_or(false)
+    }
+
+    fn is_match_with_budget(
+        &self,
+        text: &str,
+        scratch: &mut GlobScratch,
+        budget: &mut MatchBudget,
+    ) -> Result<bool, MatchBudgetExceeded> {
         let num_states = self.states.len();
-        let mut visited = vec![0_u32; num_states];
-        let mut generation: u32 = 1;
-        let mut current = Vec::new();
-        let mut next = Vec::new();
-        let mut work_stack = Vec::new();
+        let mut generation = scratch.prepare(num_states);
 
         add_epsilon_closure(
             &self.states,
             self.start,
-            &mut current,
-            &mut visited,
+            &mut scratch.current,
+            &mut scratch.visited,
             generation,
-            &mut work_stack,
-        );
+            &mut scratch.work_stack,
+            budget,
+        )?;
 
         for ch in text.chars() {
-            if current.is_empty() {
-                return false;
+            if scratch.current.is_empty() {
+                return Ok(false);
             }
-            generation = generation.wrapping_add(1);
-            if generation == 0 {
-                visited.fill(0);
-                generation = 1;
-            }
-            next.clear();
+            generation = scratch.next_generation();
+            scratch.next.clear();
 
-            for &state_id in &current {
+            for index in 0..scratch.current.len() {
+                let Some(&state_id) = scratch.current.get(index) else {
+                    break;
+                };
+                budget.consume(1)?;
                 let target = match self.states.get(state_id) {
-                    Some(State::Char { expected, next }) if *expected == ch => Some(*next),
-                    Some(State::AnyNonSlash { next }) if ch != '/' => Some(*next),
+                    Some(State::Char { expected, next }) => (*expected == ch).then_some(*next),
+                    Some(State::AnyNonSlash { next }) => (ch != '/').then_some(*next),
                     Some(State::AnyChar { next }) => Some(*next),
                     Some(State::Class {
                         negated,
                         ranges,
                         next,
-                    }) if ch != '/' && class_matches(*negated, ranges, ch) => Some(*next),
-                    _ => None,
+                    }) => {
+                        if ch == '/' {
+                            None
+                        } else {
+                            budget.consume(ranges.len().saturating_sub(1))?;
+                            class_matches(*negated, ranges, ch).then_some(*next)
+                        }
+                    }
+                    Some(State::Split { .. } | State::Jump { .. } | State::Match) | None => None,
                 };
                 if let Some(target_id) = target {
                     add_epsilon_closure(
                         &self.states,
                         target_id,
-                        &mut next,
-                        &mut visited,
+                        &mut scratch.next,
+                        &mut scratch.visited,
                         generation,
-                        &mut work_stack,
-                    );
+                        &mut scratch.work_stack,
+                        budget,
+                    )?;
                 }
             }
-            std::mem::swap(&mut current, &mut next);
+            std::mem::swap(&mut scratch.current, &mut scratch.next);
         }
 
-        current
+        Ok(scratch
+            .current
             .iter()
-            .any(|&state_id| matches!(self.states.get(state_id), Some(State::Match)))
+            .any(|&state_id| matches!(self.states.get(state_id), Some(State::Match))))
     }
 }
 
@@ -421,11 +647,13 @@ fn add_epsilon_closure(
     visited: &mut [u32],
     generation: u32,
     work_stack: &mut Vec<usize>,
-) {
+    budget: &mut MatchBudget,
+) -> Result<(), MatchBudgetExceeded> {
     work_stack.clear();
     work_stack.push(start);
 
     while let Some(state_id) = work_stack.pop() {
+        budget.consume(1)?;
         let Some(mark) = visited.get_mut(state_id) else {
             continue;
         };
@@ -444,6 +672,7 @@ fn add_epsilon_closure(
             None => {}
         }
     }
+    Ok(())
 }
 
 fn push_state(states: &mut Vec<State>, state: State) -> Option<usize> {

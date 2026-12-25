@@ -1,6 +1,7 @@
 //! Behavior-named integration tests for confined recursive walk and glob matching.
 
 use std::{
+    fmt::Write as _,
     fs::{self, File},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -8,7 +9,8 @@ use std::{
 };
 
 use oms_platform_fs_safe::{
-    EntryKind, FsSafeError, SafeDir, WalkConfig, WalkLimitReason, glob_match, walk_confined,
+    EntryKind, FsSafeError, SafeDir, WalkConfig, WalkLimitReason, WalkProblem, WalkProblemReason,
+    glob_match, walk_confined, walk_confined_from,
 };
 
 struct TempWorkspace {
@@ -664,4 +666,494 @@ fn walk_confined_bounds_per_dir_listing_and_stack_buffering_to_scan_budget() {
         excluded_report.limit_reason,
         Some(WalkLimitReason::MaxScannedEntries)
     );
+}
+
+#[test]
+fn walk_confined_from_enters_hidden_and_ignored_start_dirs_and_validates_start_path() {
+    let ws = TempWorkspace::new("walk-from");
+    fs::create_dir_all(ws.path().join(".github/workflows")).unwrap();
+    fs::create_dir_all(ws.path().join("build/nested/deep")).unwrap();
+    fs::write(ws.path().join(".gitignore"), b"build/\n").unwrap();
+    fs::write(ws.path().join(".github/workflows/ci.yml"), b"name: ci").unwrap();
+    fs::write(ws.path().join(".github/.hidden-inside"), b"secret").unwrap();
+    fs::write(ws.path().join(".github/.gitignore"), b"*.tmp\n").unwrap();
+    fs::write(ws.path().join(".github/workflows/scratch.tmp"), b"skip").unwrap();
+    fs::write(ws.path().join("build/nested/out.txt"), b"ok").unwrap();
+    fs::write(ws.path().join("build/nested/deep/leaf.txt"), b"deep").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+
+    // Starting at hidden `.github` enters it with `include_hidden: false`, keeps `rel_path`
+    // relative to root, and still applies hidden and `.gitignore` rules below `.github`.
+    let gh_report = root
+        .walk_confined_from(".github", &WalkConfig::default())
+        .unwrap();
+    assert!(!gh_report.truncated);
+    assert_eq!(gh_report.problems, []);
+    let gh_paths: Vec<&str> = gh_report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert_eq!(
+        gh_paths,
+        vec![".github/workflows", ".github/workflows/ci.yml"]
+    );
+
+    // Starting at a directory ignored by root `.gitignore` enters it normally, and `max_depth`
+    // counts depth beneath `start_rel_path`.
+    let build_cfg = WalkConfig {
+        max_depth: 1,
+        ..WalkConfig::default()
+    };
+    let build_report = walk_confined_from(&root, "build", &build_cfg).unwrap();
+    assert!(build_report.truncated);
+    assert_eq!(build_report.limit_reason, Some(WalkLimitReason::MaxDepth));
+    let build_paths: Vec<&str> = build_report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert_eq!(build_paths, vec!["build/nested"]);
+
+    // Missing start path fails closed with NotFound; file start path fails with NotADirectory.
+    assert!(matches!(
+        walk_confined_from(&root, "missing-dir", &WalkConfig::default()),
+        Err(FsSafeError::NotFound { .. })
+    ));
+    assert!(matches!(
+        walk_confined_from(&root, ".github/workflows/ci.yml", &WalkConfig::default()),
+        Err(FsSafeError::NotADirectory { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        symlink(ws.path().join("build"), ws.path().join("build-link")).unwrap();
+        assert!(matches!(
+            walk_confined_from(&root, "build-link", &WalkConfig::default()),
+            Err(FsSafeError::SymlinkBlocked { .. })
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_confined_skips_unreadable_child_directory_and_records_problem() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let ws = TempWorkspace::new("unreadable-subdir");
+    let locked = ws.path().join("locked");
+    fs::create_dir_all(ws.path().join("alpha")).unwrap();
+    fs::create_dir_all(&locked).unwrap();
+    fs::create_dir_all(ws.path().join("omega")).unwrap();
+    fs::write(ws.path().join("alpha/a.txt"), b"a").unwrap();
+    fs::write(locked.join("secret.txt"), b"hidden").unwrap();
+    fs::write(ws.path().join("omega/z.txt"), b"z").unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::read_dir(&locked).is_err();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let result = walk_confined(&root, &WalkConfig::default());
+    // Restore permissions before assertions so TempWorkspace cleanup always succeeds.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+    if !unreadable {
+        // Running as root/CAP_DAC_OVERRIDE bypasses mode 0o000 checks.
+        return;
+    }
+
+    let report = result.unwrap();
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert!(paths.contains(&"alpha/a.txt"));
+    assert!(paths.contains(&"omega/z.txt"));
+    assert!(!paths.contains(&"locked/secret.txt"));
+    assert_eq!(
+        report.problems,
+        vec![WalkProblem {
+            rel_path: "locked".to_owned(),
+            reason: WalkProblemReason::PermissionDenied,
+        }]
+    );
+    assert_eq!(report.omitted_problems, 0);
+}
+
+#[test]
+fn walk_confined_reports_truncated_invalid_utf8_unreadable_and_capped_gitignore() {
+    // 1. Truncated `.gitignore` (> 64 KiB) drops the trailing partial line instead of parsing a
+    //    cut prefix such as `/src/` from `/src/generated/`.
+    let ws = TempWorkspace::new("gitignore-edge");
+    fs::create_dir_all(ws.path().join("src/generated")).unwrap();
+    fs::create_dir_all(ws.path().join("utf8_sub")).unwrap();
+    fs::create_dir_all(ws.path().join("bad_gi/.gitignore")).unwrap();
+    fs::write(ws.path().join("src/keep.rs"), b"keep").unwrap();
+    fs::write(ws.path().join("src/generated/gen.rs"), b"gen").unwrap();
+    fs::write(ws.path().join("drop.log"), b"ignored").unwrap();
+
+    let mut oversized = Vec::from(&b"*.log\n"[..]);
+    // Pad comments so `/src/` lands right before 65,536 and `generated/\n` crosses the boundary.
+    while oversized.len() + 64 < 65_531 {
+        oversized.extend_from_slice(b"# ");
+        oversized.extend_from_slice(&[b'x'; 61]);
+        oversized.push(b'\n');
+    }
+    let pad_len = 65_530_usize.saturating_sub(oversized.len());
+    oversized.push(b'#');
+    oversized.extend(std::iter::repeat_n(b'p', pad_len.saturating_sub(1)));
+    oversized.push(b'\n');
+    // Line starting at byte 65,531: bytes 65,531..65,536 are `/src/`, followed by `generated/\n`.
+    oversized.extend_from_slice(b"/src/generated/\n");
+    assert!(oversized.len() > 65_536);
+    fs::write(ws.path().join(".gitignore"), &oversized).unwrap();
+
+    // 2. Non-UTF-8 line inside `utf8_sub/.gitignore` skips only the bad line and preserves valid
+    //    rules before and after it.
+    fs::write(
+        ws.path().join("utf8_sub/.gitignore"),
+        b"*.first\n# invalid \xff\xfe comment\n*.second\n",
+    )
+    .unwrap();
+    fs::write(ws.path().join("utf8_sub/a.first"), b"ignored").unwrap();
+    fs::write(ws.path().join("utf8_sub/b.second"), b"ignored").unwrap();
+    fs::write(ws.path().join("utf8_sub/keep.rs"), b"keep").unwrap();
+
+    // 3. `bad_gi/.gitignore` is a directory (unreadable as a regular file).
+    fs::write(ws.path().join("bad_gi/visible.txt"), b"ok").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let report = walk_confined(&root, &WalkConfig::default()).unwrap();
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+
+    assert!(!paths.contains(&"drop.log"));
+    assert!(
+        paths.contains(&"src/keep.rs"),
+        "truncated partial rule `/src/` must be dropped so `src/keep.rs` stays visible"
+    );
+    assert!(!paths.contains(&"utf8_sub/a.first"));
+    assert!(!paths.contains(&"utf8_sub/b.second"));
+    assert!(paths.contains(&"utf8_sub/keep.rs"));
+    assert!(paths.contains(&"bad_gi/visible.txt"));
+
+    assert!(report.problems.contains(&WalkProblem {
+        rel_path: ".gitignore".to_owned(),
+        reason: WalkProblemReason::GitignoreTruncated,
+    }));
+    assert!(report.problems.contains(&WalkProblem {
+        rel_path: "utf8_sub/.gitignore".to_owned(),
+        reason: WalkProblemReason::GitignoreInvalidUtf8,
+    }));
+    assert!(report.problems.contains(&WalkProblem {
+        rel_path: "bad_gi/.gitignore".to_owned(),
+        reason: WalkProblemReason::GitignoreUnreadable,
+    }));
+
+    // 4. Exceeding MAX_STACKED_GITIGNORE_RULES records GitignoreRuleLimitExceeded.
+    let ws_cap = TempWorkspace::new("gitignore-rule-cap");
+    let mut many_rules = String::new();
+    for index in 0..2_100_usize {
+        writeln!(many_rules, "rule_{index:04}.tmp").unwrap();
+    }
+    fs::write(ws_cap.path().join(".gitignore"), many_rules).unwrap();
+    fs::write(ws_cap.path().join("keep.txt"), b"ok").unwrap();
+
+    let cap_root = SafeDir::open(ws_cap.path()).unwrap();
+    let cap_report = walk_confined(&cap_root, &WalkConfig::default()).unwrap();
+    assert!(cap_report.problems.contains(&WalkProblem {
+        rel_path: ".gitignore".to_owned(),
+        reason: WalkProblemReason::GitignoreRuleLimitExceeded,
+    }));
+}
+
+#[test]
+fn walk_confined_terminates_deterministically_when_glob_match_step_budget_is_exhausted() {
+    let ws = TempWorkspace::new("glob-step-budget");
+    // Construct 16 brace-heavy `.gitignore` patterns (~3,600 bytes each, under the 64 KiB cap)
+    // paired with long filenames to reliably exceed MAX_GLOB_MATCH_STEPS deterministically.
+    let pattern_line = format!("{}b\n", "{,a}".repeat(450));
+    let mut gitignore = String::new();
+    for _ in 0..16_usize {
+        gitignore.push_str(&pattern_line);
+    }
+    assert!(gitignore.len() <= 64 * 1024);
+    fs::write(ws.path().join(".gitignore"), &gitignore).unwrap();
+
+    let prefix = "a".repeat(160);
+    for index in 0..160_usize {
+        fs::write(ws.path().join(format!("{prefix}_{index:03}.txt")), b"x").unwrap();
+    }
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let first = walk_confined(&root, &WalkConfig::default()).unwrap();
+    let second = walk_confined(&root, &WalkConfig::default()).unwrap();
+
+    assert!(first.truncated);
+    assert_eq!(first.limit_reason, Some(WalkLimitReason::MaxMatchSteps));
+    assert_eq!(
+        first, second,
+        "step-budget termination must be deterministic across runs"
+    );
+}
+
+#[test]
+fn walk_confined_records_invalid_gitignore_rule_problem_for_unparseable_rule() {
+    let ws = TempWorkspace::new("gitignore-invalid-rule");
+    fs::write(ws.path().join(".gitignore"), "foo{\n*.tmp\n").unwrap();
+    fs::write(ws.path().join("keep.txt"), b"ok").unwrap();
+    fs::write(ws.path().join("drop.tmp"), b"no").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let report = walk_confined(&root, &WalkConfig::default()).unwrap();
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert!(paths.contains(&"keep.txt"));
+    assert!(!paths.contains(&"drop.tmp"));
+    assert!(report.problems.contains(&WalkProblem {
+        rel_path: ".gitignore".to_owned(),
+        reason: WalkProblemReason::GitignoreInvalidRule,
+    }));
+}
+
+#[test]
+fn walk_confined_completes_large_repo_with_234_rule_visual_studio_gitignore() {
+    // Representative 234-rule GitHub VisualStudio.gitignore covering plain names, suffix globs,
+    // prefix globs, prefix+suffix globs, character classes, and directory rules.
+    const BASE_VS_RULES: &[&str] = &[
+        "*.rsuser",
+        "*.suo",
+        "*.user",
+        "*.userosscache",
+        "*.sln.docstates",
+        "*.userprefs",
+        "mono_crash.*",
+        "[Dd]ebug/",
+        "[Dd]ebugPublic/",
+        "[Rr]elease/",
+        "[Rr]eleases/",
+        "x64/",
+        "x86/",
+        "[Ww][Ii][Nn]32/",
+        "[Aa][Rr][Mm]/",
+        "[Aa][Rr][Mm]64/",
+        "bld/",
+        "[Bb]in/",
+        "[Oo]bj/",
+        "[Ll]og/",
+        "[Ll]ogs/",
+        ".vs/",
+        "Generated Files/",
+        "[Tt]est[Rr]esult*/",
+        "[Bb]uild[Ll]og.*",
+        "*.VisualState.xml",
+        "TestResult.xml",
+        "nunit-*.xml",
+        "BenchmarkDotNet.Artifacts/",
+        "project.lock.json",
+        "project.fragment.lock.json",
+        "artifacts/",
+        "*_i.c",
+        "*_p.c",
+        "*_h.h",
+        "*.ilk",
+        "*.meta",
+        "*.obj",
+        "*.iobj",
+        "*.pch",
+        "*.pdb",
+        "*.ipdb",
+        "*.pgc",
+        "*.pgd",
+        "*.rsp",
+        "*.sbr",
+        "*.tlb",
+        "*.tli",
+        "*.tlh",
+        "*.tmp",
+        "*.tmp_proj",
+        "*_wpftmp.csproj",
+        "*.log",
+        "*.tlog",
+        "*.vspscc",
+        "*.vssscc",
+        ".builds",
+        "*.pidb",
+        "*.svclog",
+        "*.scc",
+        "_Chutzpah*",
+        "ipch/",
+        "*.aps",
+        "*.ncb",
+        "*.opendb",
+        "*.opensdf",
+        "*.sdf",
+        "*.cachefile",
+        "*.VC.db",
+        "*.VC.VC.opendb",
+        "*.psess",
+        "*.vsp",
+        "*.vspx",
+        "*.sap",
+        "*.e2e",
+        "$tf/",
+        "*.gpState",
+        "_ReSharper*/",
+        "*.[Rr]e[Ss]harper",
+        "*.DotSettings.user",
+        "_TeamCity*",
+        "*.dotCover",
+        ".axoCover/*",
+        "!.axoCover/settings.json",
+        "*.coverage",
+        "*.coveragexml",
+        "_NCrunch_*",
+        ".*crunch*.local.xml",
+        "nCrunchTemp_*",
+        "*.mm.*",
+        "AutoTest.Net/",
+        ".sass-cache/",
+        "[Ee]xpress/",
+        "DocProject/buildhelp/",
+        "DocProject/Help/*.HxT",
+        "DocProject/Help/*.HxC",
+        "DocProject/Help/*.hhc",
+        "DocProject/Help/*.hhk",
+        "DocProject/Help/*.hhp",
+        "DocProject/Help/Html2",
+        "DocProject/Help/html",
+        "publish/",
+        "*.[Pp]ublish.xml",
+        "*.azurePubxml",
+        "*.pubxml",
+        "*.publishproj",
+        "PublishScripts/",
+        "*.nupkg",
+        "*.snupkg",
+        "**/[Pp]ackages/*",
+        "!**/[Pp]ackages/build/",
+        "*.nuget.props",
+        "*.nuget.targets",
+        "csx/",
+        "*.build.csdef",
+        "ecf/",
+        "rcf/",
+        "AppPackages/",
+        "BundleArtifacts/",
+        "Package.StoreAssociation.xml",
+        "_pkginfo.txt",
+        "*.appx",
+        "*.appxbundle",
+        "*.appxupload",
+        "*.[Cc]ache",
+        "!?*.[Cc]ache/",
+        "ClientBin/",
+        "~$*",
+        "*~",
+        "*.dbmdl",
+        "*.dbproj.schemaview",
+        "*.jfm",
+        "*.pfx",
+        "*.publishsettings",
+        "orleans.codegen.cs",
+        "Generated_Code/",
+        "_UpgradeReport_Files/",
+        "Backup*/",
+        "UpgradeLog*.XML",
+        "UpgradeLog*.htm",
+        "ServiceFabricBackup/",
+        "*.rptproj.bak",
+        "*.mdf",
+        "*.ldf",
+        "*.ndf",
+        "*.rdl.data",
+        "*.bim.layout",
+        "*.bim_*.settings",
+        "*.rptproj.rsuser",
+        "*- [Bb]ackup.rdl",
+        "*- [Bb]ackup ([0-9]).rdl",
+        "FakesAssemblies/",
+        "*.GhostDoc.xml",
+        ".ntvs_analysis.dat",
+        "node_modules/",
+        "*.plg",
+        "*.opt",
+        "*.vbw",
+        "**/*.HTMLClient/GeneratedArtifacts",
+        "**/*.DesktopClient/GeneratedArtifacts",
+        "**/ModelManifest.xml",
+        "_Pvt_Extensions",
+        "paket-files/",
+        ".fake/",
+        ".cr/personal",
+        "__pycache__/",
+        "*.pyc",
+        "*.pyo",
+        "*.pyd",
+        ".Python",
+        "*.code-workspace",
+        ".ionide/",
+        "*.bak",
+        "*.orig",
+        "*.rej",
+        "*.swp",
+        "*.swo",
+    ];
+
+    let mut rules: Vec<String> = BASE_VS_RULES
+        .iter()
+        .map(|rule| (*rule).to_owned())
+        .collect();
+    let mut extra = 0_usize;
+    while rules.len() < 234 {
+        rules.push(format!("*.vs_ext_{extra:03}"));
+        extra += 1;
+    }
+    assert_eq!(rules.len(), 234);
+
+    let ws = TempWorkspace::new("visual-studio-gitignore");
+    fs::write(ws.path().join(".gitignore"), rules.join("\n")).unwrap();
+
+    // Populate ~4,000 source & test files plus ignored build outputs.
+    for dir_name in ["src", "lib", "docs", "test"] {
+        for sub in 0..10_usize {
+            let sub_dir = ws.path().join(dir_name).join(format!("mod_{sub:02}"));
+            fs::create_dir_all(&sub_dir).unwrap();
+            for file_idx in 0..100_usize {
+                fs::write(sub_dir.join(format!("item_{file_idx:03}.cs")), b"// ok").unwrap();
+            }
+        }
+    }
+    fs::create_dir_all(ws.path().join("src/bin")).unwrap();
+    fs::write(ws.path().join("src/bin/app.dll"), b"bin").unwrap();
+    fs::write(ws.path().join("solution.suo"), b"ignored").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let report = walk_confined(&root, &WalkConfig::default()).unwrap();
+
+    assert!(
+        !report.truncated,
+        "234-rule VisualStudio.gitignore walk over 4,000 files must complete without truncation: {:?}",
+        report.limit_reason
+    );
+    assert_eq!(report.limit_reason, None);
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert!(paths.contains(&"test/mod_09/item_099.cs"));
+    assert!(paths.contains(&"src/mod_00/item_000.cs"));
+    assert!(!paths.contains(&"solution.suo"));
+    assert!(!paths.contains(&"src/bin/app.dll"));
 }

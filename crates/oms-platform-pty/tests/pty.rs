@@ -1,9 +1,11 @@
 //! Behavior-named integration tests for `oms-platform-pty`.
 
+#[cfg(any(unix, windows))]
+use std::io::Read;
 #[cfg(unix)]
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use oms_platform_pty::PtyCommand;
 use oms_platform_pty::{
     DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, MAX_PTY_DIMENSION, MIN_PTY_DIMENSION, PtyError, PtySize,
@@ -158,7 +160,7 @@ fn pty_child_receives_input_written_to_master() {
     let mut reader = master.try_clone_reader().unwrap();
     let mut writer = master.try_clone_writer().unwrap();
 
-    writer.write_all(b"wave0-pty-ok\n").unwrap();
+    writer.write_all(b"pty-input-ok\n").unwrap();
     writer.flush().unwrap();
 
     let mut output = String::new();
@@ -167,7 +169,7 @@ fn pty_child_receives_input_written_to_master() {
 
     assert!(status.success(), "unexpected status: {status:?}");
     assert!(
-        output.contains("echo:wave0-pty-ok"),
+        output.contains("echo:pty-input-ok"),
         "expected child reply in output, got {output:?}"
     );
 }
@@ -286,4 +288,115 @@ fn pty_spawn_honors_env_clear_and_explicit_environment_overrides() {
         output.contains("manifest=unset;home=unset;explicit=visible;prior=unset"),
         "expected cleared parent environment with explicit variable, got {output:?}"
     );
+}
+
+#[cfg(windows)]
+fn windows_cmd_exe_path() -> std::path::PathBuf {
+    if let Some(comspec) = std::env::var_os("COMSPEC") {
+        let path = std::path::PathBuf::from(comspec);
+        if path.is_absolute() && path.is_file() {
+            return path;
+        }
+    }
+    let system_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        );
+    system_root.join("System32").join("cmd.exe")
+}
+
+#[cfg(windows)]
+#[test]
+fn pty_spawns_cmd_on_windows_conpty_and_reads_output_to_eof() {
+    let pair = open_pty(PtySize::new(96, 31).unwrap()).unwrap();
+    let (mut master, slave) = pair.into_parts();
+
+    let mut command = PtyCommand::new(windows_cmd_exe_path());
+    command.args(["/C", "echo oms-conpty-eof-ok"]);
+
+    let mut child = slave.spawn(&command).unwrap();
+    let mut output = Vec::new();
+    master.read_to_end(&mut output).unwrap();
+
+    let status = child.wait().unwrap();
+    assert!(status.success(), "unexpected status: {status:?}");
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("oms-conpty-eof-ok"),
+        "expected child output before EOF, got {text:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn pty_cloned_reader_observes_eof_after_master_drop_without_deadlock() {
+    // 1. Split reader + writer pattern: keeping a cloned writer open across `drop(master)` runs
+    //    the child cleanly to exit `0` while the cloned reader observes full output and clean EOF.
+    let pair = open_pty(PtySize::default()).unwrap();
+    let (master, slave) = pair.into_parts();
+    let mut reader = master.try_clone_reader().unwrap();
+    let writer = master.try_clone_writer().unwrap();
+
+    let mut command = PtyCommand::new(windows_cmd_exe_path());
+    command.args(["/C", "echo oms-conpty-clone-ok"]);
+
+    let mut child = slave.spawn(&command).unwrap();
+    drop(master);
+
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).unwrap();
+    drop(writer);
+
+    let status = child.wait().unwrap();
+    assert!(status.success(), "unexpected status: {status:?}");
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("oms-conpty-clone-ok"),
+        "expected cloned reader output before EOF, got {text:?}"
+    );
+
+    // 2. Reader-only master drop: `PtyReader` shares the input pipe handle with `PtyMaster`, so
+    //    dropping `master` without a separate writer matches Unix PTY semantics — the child runs
+    //    to exit `0` (no premature `CTRL_CLOSE_EVENT`) and `reader` observes full output and EOF
+    //    without deadlocking.
+    let pair2 = open_pty(PtySize::default()).unwrap();
+    let (master2, slave2) = pair2.into_parts();
+    let mut reader2 = master2.try_clone_reader().unwrap();
+
+    let mut command2 = PtyCommand::new(windows_cmd_exe_path());
+    command2.args(["/C", "echo oms-conpty-drop-ok"]);
+
+    let mut child2 = slave2.spawn(&command2).unwrap();
+    drop(master2);
+
+    let mut output2 = Vec::new();
+    reader2.read_to_end(&mut output2).unwrap();
+
+    let status2 = child2.wait().unwrap();
+    assert!(status2.success(), "unexpected status: {status2:?}");
+    let text2 = String::from_utf8_lossy(&output2);
+    assert!(
+        text2.contains("oms-conpty-drop-ok"),
+        "expected cloned reader output before EOF, got {text2:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn pty_windows_rejects_relative_program_and_batch_files() {
+    for rejected in [
+        "cmd.exe",
+        r".\cmd.exe",
+        r"C:\Windows\System32\fake.bat",
+        r"C:\Windows\System32\fake.CMD . ",
+    ] {
+        let pair = open_pty(PtySize::default()).unwrap();
+        let command = PtyCommand::new(rejected);
+        assert!(
+            matches!(pair.slave.spawn(&command), Err(PtyError::Io { .. })),
+            "expected Windows ConPTY spawn to reject {rejected:?}"
+        );
+    }
 }

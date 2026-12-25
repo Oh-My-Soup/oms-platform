@@ -171,3 +171,114 @@ fn known_directories_are_absolute() {
         assert!(dir.is_absolute(), "{}", dir.display());
     }
 }
+
+#[test]
+fn sqlite_helpers_prepare_private_files_and_harden_sidecars() {
+    let root = TempDir::new().unwrap();
+    let db_dir = root.path().join("state").join("db");
+    let db_path = db_dir.join("store.sqlite");
+
+    // Creates missing private parent directory and private database file.
+    private::prepare_private_sqlite_file(&db_path).unwrap();
+    assert!(db_path.is_file());
+    // Calling again on an existing file succeeds without overwriting contents.
+    fs::write(&db_path, b"sqlite-data").unwrap();
+    private::prepare_private_sqlite_file(&db_path).unwrap();
+    assert_eq!(fs::read(&db_path).unwrap(), b"sqlite-data");
+
+    // Create WAL and SHM sidecar files and harden the database + sidecars.
+    let wal_path = db_dir.join("store.sqlite-wal");
+    let shm_path = db_dir.join("store.sqlite-shm");
+    fs::write(&wal_path, b"wal").unwrap();
+    fs::write(&shm_path, b"shm").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // Loosen permissions on directory, database, and sidecars.
+        fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&shm_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // prepare tightens owned non-shared existing parent directory back to 0700.
+        private::prepare_private_sqlite_file(&db_path).unwrap();
+        assert_eq!(fs::symlink_metadata(&db_dir).unwrap().mode() & 0o777, 0o700);
+
+        // harden restricts database and regular -wal/-shm sidecars to 0600.
+        private::harden_sqlite_db_files(&db_path).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&db_path).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&wal_path).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&shm_path).unwrap().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        private::harden_sqlite_db_files(&db_path).unwrap();
+    }
+
+    // Concurrent prepare calls on a fresh path serialize cleanly under CREATE_LOCK.
+    let race_path = root.path().join("concurrent").join("race.sqlite");
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let path = race_path.clone();
+            std::thread::spawn(move || private::prepare_private_sqlite_file(&path).unwrap())
+        })
+        .collect();
+    for handle in threads {
+        handle.join().unwrap();
+    }
+    assert!(race_path.is_file());
+}
+
+#[test]
+fn sqlite_helpers_refuse_symlinked_database_parent_and_skip_symlinked_sidecars() {
+    let root = TempDir::new().unwrap();
+    let real_dir = root.path().join("real");
+    let link_dir_path = root.path().join("link-dir");
+    fs::create_dir(&real_dir).unwrap();
+    if !link_dir(&real_dir, &link_dir_path) {
+        return;
+    }
+
+    // Symlinked parent directory is rejected.
+    let err = private::prepare_private_sqlite_file(&link_dir_path.join("db.sqlite")).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    // Symlinked database file is rejected, and symlinked -wal sidecar is never followed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let outside = root.path().join("outside.txt");
+        fs::write(&outside, b"outside").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let linked_db = real_dir.join("linked.sqlite");
+        symlink(&outside, &linked_db).unwrap();
+        let err = private::prepare_private_sqlite_file(&linked_db).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        let real_db = real_dir.join("real.sqlite");
+        private::prepare_private_sqlite_file(&real_db).unwrap();
+        let linked_wal = real_dir.join("real.sqlite-wal");
+        symlink(&outside, &linked_wal).unwrap();
+
+        private::harden_sqlite_db_files(&real_db).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&outside).unwrap().mode() & 0o777,
+            0o644,
+            "harden_sqlite_db_files must not chmod the target of a symlinked -wal sidecar"
+        );
+    }
+}

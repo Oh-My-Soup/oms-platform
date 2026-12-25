@@ -42,8 +42,9 @@ pub use path::{
 };
 pub use root::{BoundedDirListing, BoundedRead, ConfinedRoot, DirEntryInfo, EntryKind};
 pub use walk::{
-    DEFAULT_WALK_MAX_DEPTH, DEFAULT_WALK_MAX_ENTRIES, SafeDir, WalkConfig, WalkEntry,
-    WalkLimitReason, WalkReport, glob_match, walk_confined,
+    DEFAULT_WALK_MAX_DEPTH, DEFAULT_WALK_MAX_ENTRIES, MAX_GLOB_MATCH_STEPS, MAX_WALK_PROBLEMS,
+    SafeDir, WalkConfig, WalkEntry, WalkLimitReason, WalkProblem, WalkProblemReason, WalkReport,
+    glob_match, walk_confined, walk_confined_from,
 };
 pub use workspace_root::{
     ContainedPath, WorkspaceBoundary, WorkspacePathError, check_path_text,
