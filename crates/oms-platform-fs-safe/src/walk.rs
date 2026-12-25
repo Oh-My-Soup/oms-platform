@@ -116,7 +116,8 @@ pub enum WalkProblemReason {
     /// A subdirectory below start was replaced by a symlink, junction, or magic link during
     /// traversal and was skipped without following it.
     SymlinkBlocked,
-    /// A subdirectory below start could not be opened or listed due to another filesystem error.
+    /// A subdirectory below start could not be opened or listed due to another filesystem error,
+    /// or because its name is not Unicode.
     UnreadableDirectory,
     /// A `.gitignore` file exceeded the per-file byte limit; the trailing partial line and excess
     /// bytes were omitted (`CS-33`).
@@ -151,7 +152,8 @@ pub struct WalkReport {
     pub entries: Vec<WalkEntry>,
     /// `true` if one or more entries or subdirectories were omitted due to a bound.
     pub truncated: bool,
-    /// Primary bound that caused truncation, or `None` when the walk completed fully.
+    /// Primary bound that caused truncation, or `None` when no bound stopped the walk. Directories
+    /// that were skipped for another reason are in [`Self::problems`].
     pub limit_reason: Option<WalkLimitReason>,
     /// Non-fatal problems recorded below the start directory (capped at [`MAX_WALK_PROBLEMS`]).
     pub problems: Vec<WalkProblem>,
@@ -365,80 +367,67 @@ fn walk_confined_from_with_budget(
             false
         };
 
-        if excluded_by_config || excluded_by_gitignore {
-            // Under gitignore semantics, never descend into directories excluded by `.gitignore`.
-            // For directories excluded solely by `exclude_patterns`, descend only when an explicit
-            // path-scoped `!` rule in `exclude_patterns` targets a descendant beneath `rel_path`.
-            if is_dir
-                && !excluded_by_gitignore
-                && child_depth < effective_max_depth
-                && may_unexclude_descendant(&exclude_rules, &rel_path)
-            {
-                let remaining_budget = scan_budget.saturating_sub(scanned_count);
-                let spec = FrameSpec {
-                    rel_prefix: rel_path,
-                    depth: child_depth,
-                    inherited_config_excluded: true,
-                    inherited_gitignore_excluded: false,
-                    respect_gitignore_names: config.respect_gitignore_names,
-                    entry_limit: remaining_budget.min(MAX_ENTRIES_PER_DIR),
-                };
-                if let Some(child_frame) = open_child_frame(
-                    &frame.dir,
-                    &raw.name,
-                    spec,
-                    &mut gitignore_rules,
-                    &mut problems,
-                ) {
-                    stack.push(child_frame);
-                    prune_stack_to_budget(&mut stack, remaining_budget);
-                }
+        // Under gitignore semantics, never descend into directories excluded by `.gitignore`.
+        // For directories excluded solely by `exclude_patterns`, descend only when an explicit
+        // path-scoped `!` rule in `exclude_patterns` targets a descendant beneath `rel_path`.
+        let is_excluded = excluded_by_config || excluded_by_gitignore;
+        let may_descend = is_dir
+            && !excluded_by_gitignore
+            && (!excluded_by_config || may_unexclude_descendant(&exclude_rules, &rel_path));
+
+        if !is_excluded {
+            if entries.len() >= config.max_entries {
+                truncated = true;
+                limit_reason = Some(WalkLimitReason::MaxEntries);
+                break 'walk;
             }
+
+            entries.push(WalkEntry {
+                rel_path: rel_path.clone(),
+                file_type: raw.kind,
+                byte_len: if raw.kind == EntryKind::File {
+                    raw.size_bytes
+                } else {
+                    0
+                },
+                modified_unix_secs: raw.modified_unix_secs,
+            });
+        }
+
+        if !may_descend {
             continue;
         }
 
-        if entries.len() >= config.max_entries {
+        if child_depth >= effective_max_depth {
             truncated = true;
-            limit_reason = Some(WalkLimitReason::MaxEntries);
-            break 'walk;
+            limit_reason.get_or_insert(WalkLimitReason::MaxDepth);
+            continue;
         }
 
-        entries.push(WalkEntry {
-            rel_path: rel_path.clone(),
-            file_type: raw.kind,
-            byte_len: if raw.kind == EntryKind::File {
-                raw.size_bytes
-            } else {
-                0
-            },
-            modified_unix_secs: raw.modified_unix_secs,
-        });
+        // The shown name would open nothing or another directory.
+        if !raw.has_exact_name {
+            problems.record(rel_path, WalkProblemReason::UnreadableDirectory);
+            continue;
+        }
 
-        if is_dir {
-            if child_depth >= effective_max_depth {
-                truncated = true;
-                limit_reason.get_or_insert(WalkLimitReason::MaxDepth);
-                continue;
-            }
-            let remaining_budget = scan_budget.saturating_sub(scanned_count);
-            let spec = FrameSpec {
-                rel_prefix: rel_path,
-                depth: child_depth,
-                inherited_config_excluded: false,
-                inherited_gitignore_excluded: false,
-                respect_gitignore_names: config.respect_gitignore_names,
-                entry_limit: remaining_budget.min(MAX_ENTRIES_PER_DIR),
-            };
-            if let Some(child_frame) = open_child_frame(
-                &frame.dir,
-                &raw.name,
-                spec,
-                &mut gitignore_rules,
-                &mut problems,
-            ) {
-                stack.push(child_frame);
-                prune_stack_to_budget(&mut stack, remaining_budget);
-            }
+        let remaining_budget = scan_budget.saturating_sub(scanned_count);
+        let spec = FrameSpec {
+            rel_prefix: rel_path,
+            depth: child_depth,
+            inherited_config_excluded: excluded_by_config,
+            inherited_gitignore_excluded: false,
+            respect_gitignore_names: config.respect_gitignore_names,
+            entry_limit: remaining_budget.min(MAX_ENTRIES_PER_DIR),
+        };
+        if let Some(child_frame) = open_child_frame(
+            &frame.dir,
+            &raw.name,
+            spec,
+            &mut gitignore_rules,
+            &mut problems,
+        ) {
+            stack.push(child_frame);
+            prune_stack_to_budget(&mut stack, remaining_budget);
         }
     }
 
@@ -671,11 +660,11 @@ fn load_gitignore_rules(
             }
             continue;
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let pattern = trim_gitignore_line(line);
+        if pattern.is_empty() || pattern.starts_with('#') {
             continue;
         }
-        let Some(rule) = ExcludeRule::parse(trimmed, prefix_opt) else {
+        let Some(rule) = ExcludeRule::parse(pattern, prefix_opt) else {
             if !recorded_invalid_rule {
                 problems.record(
                     gitignore_path.clone(),
@@ -694,6 +683,22 @@ fn load_gitignore_rules(
         }
         out_rules.push(rule);
     }
+}
+
+/// Cuts the trailing spaces of a `.gitignore` line, except for one that a backslash escapes.
+fn trim_gitignore_line(line: &str) -> &str {
+    let trimmed = line.trim_end_matches(' ');
+    let backslashes = trimmed
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'\\')
+        .count();
+    if backslashes.is_multiple_of(2) {
+        return trimmed;
+    }
+
+    line.get(..trimmed.len().saturating_add(1))
+        .unwrap_or(trimmed)
 }
 
 fn is_excluded_by_rules(
@@ -753,6 +758,7 @@ mod tests {
                 kind: EntryKind::File,
                 size_bytes: 1,
                 modified_unix_secs: None,
+                has_exact_name: true,
             })
             .collect()
     }
@@ -795,6 +801,24 @@ mod tests {
         assert!(stack[1].dir_truncated);
         assert_eq!(stack[0].pending.len(), 0);
         assert!(stack[0].dir_truncated);
+    }
+
+    #[test]
+    fn rules_also_apply_to_paths_that_are_longer_than_a_path_argument_can_be() {
+        let dir = format!("{}/", "d".repeat(240)).repeat(17);
+        let rel_path = format!("{dir}secret.tmp");
+
+        for pattern in ["*.tmp", "**/secret.*", "d*/**"] {
+            let rule = ExcludeRule::parse(pattern, None).unwrap();
+            let matched = rule.matches_with_budget(
+                &rel_path,
+                "secret.tmp",
+                false,
+                &mut GlobScratch::default(),
+                &mut MatchBudget::new(MAX_GLOB_MATCH_STEPS),
+            );
+            assert_eq!(matched, Ok(true), "{pattern}");
+        }
     }
 
     #[test]

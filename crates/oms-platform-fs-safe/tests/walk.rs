@@ -375,6 +375,119 @@ fn walk_confined_applies_exclude_patterns_and_negation_re_inclusion() {
 }
 
 #[test]
+fn an_escaped_slash_in_a_negated_exclude_still_separates_directories() {
+    let ws = TempWorkspace::new("escaped-slash");
+    fs::create_dir_all(ws.path().join("a/b")).unwrap();
+    fs::write(ws.path().join("a/b/keep.txt"), b"keep").unwrap();
+    fs::write(ws.path().join("a/b/drop.txt"), b"drop").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let cfg = WalkConfig {
+        exclude_patterns: vec!["a".to_owned(), r"!a/b\/keep.txt".to_owned()],
+        ..WalkConfig::default()
+    };
+    let report = walk_confined(&root, &cfg).unwrap();
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["a/b/keep.txt"]);
+}
+
+#[test]
+fn an_unvisited_directory_with_a_re_included_file_counts_as_truncation() {
+    let ws = TempWorkspace::new("excluded-depth");
+    fs::create_dir_all(ws.path().join("build")).unwrap();
+    fs::write(ws.path().join("build/keep.txt"), b"keep").unwrap();
+    fs::create_dir_all(ws.path().join("target")).unwrap();
+    fs::write(ws.path().join("target/out.bin"), b"bin").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let walk = |exclude_patterns: &[&str]| {
+        let cfg = WalkConfig {
+            max_depth: 1,
+            exclude_patterns: exclude_patterns
+                .iter()
+                .map(|&pattern| pattern.to_owned())
+                .collect(),
+            ..WalkConfig::default()
+        };
+        walk_confined(&root, &cfg).unwrap()
+    };
+
+    let report = walk(&["build/", "target/", "!build/keep.txt"]);
+    assert_eq!(report.entries, []);
+    assert!(report.truncated);
+    assert_eq!(report.limit_reason, Some(WalkLimitReason::MaxDepth));
+
+    let report = walk(&["build/", "target/"]);
+    assert!(!report.truncated);
+}
+
+#[test]
+fn gitignore_lines_keep_leading_and_escaped_trailing_spaces() {
+    let ws = TempWorkspace::new("gitignore-spaces");
+    let mut ignored = vec![" a.log", "b.log", " #c.log"];
+    // Windows drops a space at the end of a file name.
+    if cfg!(unix) {
+        ignored.push("d.log ");
+    }
+    for name in ignored.iter().chain(&["a.log", "#c.log"]) {
+        fs::write(ws.path().join(name), b"log").unwrap();
+    }
+    fs::write(
+        ws.path().join(".gitignore"),
+        " a.log\nb.log  \n #c.log\nd.log\\  \n",
+    )
+    .unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let report = walk_confined(&root, &WalkConfig::default()).unwrap();
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["#c.log", "a.log"]);
+    assert_eq!(report.problems, []);
+}
+
+/// macOS refuses such names.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_directory_whose_name_is_not_unicode_is_reported_and_not_confused_with_another() {
+    #[cfg(target_os = "linux")]
+    let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"d\xff".to_vec());
+    #[cfg(windows)]
+    let name: std::ffi::OsString =
+        std::os::windows::ffi::OsStringExt::from_wide(&[u16::from(b'd'), 0xD800]);
+    let shown_name = "d\u{fffd}";
+
+    let ws = TempWorkspace::new("not-unicode");
+    fs::create_dir(ws.path().join(&name)).unwrap();
+    fs::create_dir(ws.path().join(shown_name)).unwrap();
+    fs::write(ws.path().join(shown_name).join("file.txt"), b"x").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let report = walk_confined(&root, &WalkConfig::default()).unwrap();
+    let file_path = format!("{shown_name}/file.txt");
+    let visits = report
+        .entries
+        .iter()
+        .filter(|entry| entry.rel_path == file_path)
+        .count();
+    assert_eq!(visits, 1);
+    assert_eq!(
+        report.problems,
+        vec![WalkProblem {
+            rel_path: shown_name.to_owned(),
+            reason: WalkProblemReason::UnreadableDirectory,
+        }]
+    );
+}
+
+#[test]
 fn glob_match_supports_wildcards_classes_braces_and_negation() {
     // Single-segment '*' and '?'
     assert!(glob_match("*.rs", "lib.rs"));
@@ -415,12 +528,32 @@ fn glob_match_supports_wildcards_classes_braces_and_negation() {
     assert!(!glob_match("!**/*.log", "nested/error.log"));
     assert!(glob_match("!**/*.log", "nested/ok.rs"));
 
+    // `**/` after a group is at a segment boundary if every alternative ends at one.
+    assert!(glob_match("src/{foo/,bar/}**/mod.rs", "src/foo/mod.rs"));
+    assert!(glob_match("src/{foo/,bar/}**/mod.rs", "src/bar/x/mod.rs"));
+    assert!(glob_match("{a/,}**/mod.rs", "mod.rs"));
+    assert!(!glob_match("src/{foo,bar}**/mod.rs", "src/foomod.rs"));
+    assert!(!glob_match("x{**/a,b}", "xa"));
+
     // Malformed patterns fail closed
     assert!(!glob_match("!", "anything"));
     assert!(!glob_match("[unclosed", "a"));
     assert!(!glob_match("{a,b", "a"));
     assert!(!glob_match("a}b", "a}b"));
     assert!(!glob_match("trailing\\", "trailing\\"));
+}
+
+#[test]
+fn a_negated_glob_does_not_match_when_its_step_budget_runs_out() {
+    let positive = format!("*{{{}}}", ",".repeat(4_092));
+    let negated = format!("!{positive}");
+    assert!(glob_match(&positive, "a"));
+    assert!(!glob_match(&negated, "a"));
+
+    // The positive pattern matches this path too, but proving that takes more steps than allowed.
+    let long_path = "a".repeat(4_096);
+    assert!(!glob_match(&positive, &long_path));
+    assert!(!glob_match(&negated, &long_path));
 }
 
 #[test]

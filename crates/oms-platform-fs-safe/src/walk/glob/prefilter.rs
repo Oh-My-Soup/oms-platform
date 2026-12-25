@@ -49,6 +49,8 @@ impl DescendantScope {
 
         while let Some(ch) = chars.next() {
             match ch {
+                // The NFA matches `\/` like `/`, so its slash ends the segment in the next round.
+                '\\' if chars.peek() == Some(&'/') => {}
                 '\\' => {
                     if let Some(escaped) = chars.next()
                         && !seen_wildcard
@@ -213,7 +215,8 @@ impl LiteralFilter {
                         &mut best_infix,
                         &mut current,
                     );
-                    at_segment_boundary = false;
+                    // The group may end at a boundary, where the `/` of a `**/` is optional.
+                    at_segment_boundary = true;
                 }
                 literal => {
                     current.push(literal);

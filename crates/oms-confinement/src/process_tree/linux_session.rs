@@ -9,10 +9,12 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{self, ErrorKind},
+    iter,
     os::{
         fd::{AsRawFd, RawFd},
         unix::net::UnixDatagram,
     },
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -104,31 +106,17 @@ fn kill_session_with(
             let Some(pid) = name.to_str().and_then(|digits| digits.parse::<u32>().ok()) else {
                 continue;
             };
-            // The open directory names this process even if its pid is reused later.
-            let process = match File::open(entry.path()) {
-                Ok(process) => process,
-                Err(error) if is_process_gone(&error) => continue,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    continue;
-                }
-            };
-            let stat = match read_stat(process.as_raw_fd()) {
-                Ok(Some(stat)) => stat,
+            let (process, stat) = match open_member(&entry.path(), pid, leader_pid) {
+                Ok(Some(member)) => member,
                 Ok(None) => continue,
                 Err(error) => {
                     first_error.get_or_insert(error);
                     continue;
                 }
             };
-            if stat.session != leader_pid {
-                continue;
-            }
             if stat.dead {
                 dead_pids.insert(pid);
-                if seen_dead.insert((pid, stat.start_time)) {
-                    found_new_dead = true;
-                }
+                found_new_dead |= seen_dead.insert((pid, stat.start_time));
                 // A persistent dead (zombie) member explains why the kernel still holds the
                 // session ID, whereas a newly observed zombie may belong to an active forking
                 // chain and requires another confirmation pass.
@@ -145,13 +133,12 @@ fn kill_session_with(
             // Kill the whole process group and the process immediately; `SIGKILL` cannot be
             // undone by peers (unlike `SIGSTOP`/`SIGCONT`) and stops further forking.
             if stat.pgrp > 1 {
-                if let Err(error) = signal_group(stat.pgrp, libc::SIGKILL) {
-                    first_error.get_or_insert(error);
-                }
+                record_error(signal_group(stat.pgrp, libc::SIGKILL), &mut first_error);
             }
-            if let Err(error) = signal_pid(process.as_raw_fd(), libc::SIGKILL) {
-                first_error.get_or_insert(error);
-            }
+            record_error(
+                signal_pid(process.as_raw_fd(), libc::SIGKILL),
+                &mut first_error,
+            );
         }
 
         if found_unsignalled {
@@ -233,6 +220,53 @@ fn is_process_gone(error: &io::Error) -> bool {
     error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
+/// Keep the error of `result` if it is the first one.
+fn record_error(result: io::Result<()>, first_error: &mut Option<io::Error>) {
+    if let Err(error) = result {
+        first_error.get_or_insert(error);
+    }
+}
+
+/// Open the `/proc` directory `path` of the process `pid` and read its stat. Returns `Ok(None)` if
+/// the process is gone or not a member of the session led by `leader_pid`.
+///
+/// The open directory names this process even if its pid is reused later.
+fn open_member(path: &Path, pid: u32, leader_pid: u32) -> io::Result<Option<(File, ProcessStat)>> {
+    let opened = File::open(path).and_then(|process| {
+        let stat = read_stat(process.as_raw_fd())?;
+        Ok((process, stat))
+    });
+
+    match opened {
+        Ok((process, Some(stat))) if stat.session == leader_pid => Ok(Some((process, stat))),
+        Ok(_) => Ok(None),
+        Err(error) if can_skip_unreadable(&error, pid, leader_pid) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `error` from reading the `/proc` entry of `pid` says nothing about the session led by
+/// `leader_pid`.
+///
+/// With `/proc` mounted `hidepid=1`, entries of other users cannot be opened, but neither can those
+/// of members that are not dumpable. `getsid` needs no access to `/proc`, so it tells them apart
+/// and the failure to read a member is still reported.
+fn can_skip_unreadable(error: &io::Error, pid: u32, leader_pid: u32) -> bool {
+    if is_process_gone(error) {
+        return true;
+    }
+
+    error.kind() == ErrorKind::PermissionDenied && session_of(pid) != Some(leader_pid)
+}
+
+/// The session of the process `pid`, or `None` if the process is gone.
+fn session_of(pid: u32) -> Option<u32> {
+    let raw_pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: `getsid` takes one integer and accesses no caller memory.
+    let session = unsafe { libc::getsid(raw_pid) };
+    u32::try_from(session).ok()
+}
+
 #[derive(Clone, Copy)]
 struct SweepTarget {
     leader_pid: u32,
@@ -252,9 +286,6 @@ fn sweep_recent_pids(
     signal_group: &mut impl FnMut(u32, libc::c_int) -> io::Result<()>,
     first_error: &mut Option<io::Error>,
 ) -> bool {
-    let Ok(expected_session) = libc::pid_t::try_from(target.leader_pid) else {
-        return false;
-    };
     let Some(initial_pid) = start_last_pid.or_else(read_last_pid) else {
         return false;
     };
@@ -269,62 +300,73 @@ fn sweep_recent_pids(
             return false;
         };
         let distance = pid_distance(cursor, newest, target.pid_max);
-        let mut candidate = if distance > MAX_SWEEP_SPAN {
+        let first = if distance > MAX_SWEEP_SPAN {
             wrap_sub_pid(newest, MAX_SWEEP_SPAN, target.pid_max)
         } else {
             cursor
         };
-        let steps = distance.min(MAX_SWEEP_SPAN);
-        for _ in 0..=steps {
-            if candidate > 1
-                && !signalled_pids.contains(&candidate)
-                && !dead_pids.contains(&candidate)
-            {
-                if let Ok(raw_pid) = libc::pid_t::try_from(candidate) {
-                    // SAFETY: `getsid` takes one integer and accesses no caller memory.
-                    let member_session = unsafe { libc::getsid(raw_pid) };
-                    if member_session == expected_session {
-                        // SAFETY: `getpgid` takes one integer and accesses no caller memory.
-                        let raw_group = unsafe { libc::getpgid(raw_pid) };
-                        if let Ok(group) = u32::try_from(raw_group) {
-                            if group > 1 {
-                                if let Err(error) = signal_group(group, libc::SIGKILL) {
-                                    first_error.get_or_insert(error);
-                                }
-                            }
-                        }
-                        // SAFETY: `kill` takes two integers and accesses no caller memory.
-                        let ret = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
-                        if ret != 0 {
-                            let error = io::Error::last_os_error();
-                            if !is_process_gone(&error) {
-                                first_error.get_or_insert(error);
-                            }
-                        }
-                        signalled_pids.insert(candidate);
-                        if is_pid_dead(candidate) {
-                            dead_pids.insert(candidate);
-                            if candidate == newest {
-                                break;
-                            }
-                            candidate = next_pid(candidate, target.pid_max);
-                            continue;
-                        }
-                        return true;
-                    }
-                }
+
+        for pid in pids_through(first, newest, target.pid_max) {
+            if pid <= 1 || signalled_pids.contains(&pid) || dead_pids.contains(&pid) {
+                continue;
             }
-            if candidate == newest {
-                break;
+            if session_of(pid) != Some(target.leader_pid) {
+                continue;
             }
-            candidate = next_pid(candidate, target.pid_max);
+
+            record_error(kill_member(pid, signal_group), first_error);
+            signalled_pids.insert(pid);
+            if !is_pid_dead(pid) {
+                return true;
+            }
+            dead_pids.insert(pid);
         }
+
         cursor = newest;
         if sweep_started.elapsed() >= target.window {
             return false;
         }
         thread::yield_now();
     }
+}
+
+/// The PIDs from `first` through `last` in allocation order, wrapping after `pid_max`.
+fn pids_through(first: u32, last: u32, pid_max: u32) -> impl Iterator<Item = u32> {
+    let steps = pid_distance(first, last, pid_max);
+    iter::successors(Some(first), move |&pid| {
+        (pid != last).then(|| next_pid(pid, pid_max))
+    })
+    .zip(0..=steps)
+    .map(|(pid, _)| pid)
+}
+
+/// Send `SIGKILL` to the process group of `pid` and to `pid` itself. Both are tried, and the first
+/// error is returned. It is not an error if the process already ended.
+fn kill_member(
+    pid: u32,
+    signal_group: &mut impl FnMut(u32, libc::c_int) -> io::Result<()>,
+) -> io::Result<()> {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return Ok(());
+    };
+    // SAFETY: `getpgid` takes one integer and accesses no caller memory.
+    let raw_group = unsafe { libc::getpgid(raw_pid) };
+    let group_result = match u32::try_from(raw_group) {
+        Ok(group) if group > 1 => signal_group(group, libc::SIGKILL),
+        _ => Ok(()),
+    };
+
+    // SAFETY: `kill` takes two integers and accesses no caller memory.
+    let ret = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+    if ret == 0 {
+        return group_result;
+    }
+
+    let error = io::Error::last_os_error();
+    if is_process_gone(&error) {
+        return group_result;
+    }
+    group_result.and(Err(error))
 }
 
 fn is_pid_dead(pid: u32) -> bool {
@@ -650,6 +692,39 @@ mod tests {
 
         assert_eq!(error.raw_os_error(), Some(libc::EPERM));
         assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn unreadable_proc_entry_is_an_error_only_for_session_members() {
+        let mut child = spawn_session_sleeper();
+        let pid = child.id();
+        let outsider = std::process::id();
+        let can_skip =
+            |code, entry| can_skip_unreadable(&io::Error::from_raw_os_error(code), entry, pid);
+
+        // `hidepid=1` refuses entries of other users with these errors.
+        let skips_outsider = [libc::EPERM, libc::EACCES].map(|code| can_skip(code, outsider));
+        let skips_member = [libc::EPERM, libc::EACCES].map(|code| can_skip(code, pid));
+        let skips_exhaustion = [libc::EMFILE, libc::ENFILE].map(|code| can_skip(code, outsider));
+        let skips_ended = [libc::ENOENT, libc::ESRCH].map(|code| can_skip(code, pid));
+
+        child.kill().expect("clean up");
+        child.wait().expect("clean up");
+
+        assert_eq!(skips_outsider, [true, true]);
+        assert_eq!(skips_member, [false, false]);
+        assert_eq!(skips_exhaustion, [false, false]);
+        assert_eq!(skips_ended, [true, true]);
+    }
+
+    #[test]
+    fn swept_pids_end_at_the_newest_and_wrap() {
+        assert_eq!(pids_through(7, 7, 100).collect::<Vec<_>>(), [7]);
+        assert_eq!(pids_through(7, 9, 100).collect::<Vec<_>>(), [7, 8, 9]);
+        assert_eq!(
+            pids_through(99, 2, 100).collect::<Vec<_>>(),
+            [99, 100, 1, 2]
+        );
     }
 
     #[test]

@@ -20,7 +20,8 @@ static CREATE_LOCK: Mutex<()> = Mutex::new(());
 /// Prepares a private path for opening a SQLite database at `path`.
 ///
 /// - Fails closed with [`ErrorKind::InvalidInput`] if `path` or its parent directory is a symlink.
-/// - Creates missing parent directories privately (`0700` on Unix, owner-only ACL on Windows).
+/// - Creates a missing parent directory privately (`0700` on Unix, owner-only ACL on Windows).
+///   Missing directories above it get the default permissions.
 /// - On Unix, tightens an existing non-shared parent directory owned by the current user to
 ///   `0700`. Shared directories (`/`, `/tmp`, `/var/tmp`, `/dev/shm`, `/private/tmp`,
 ///   `/private/var/tmp`, and [`home_dir`]) keep their existing permissions.
@@ -75,24 +76,32 @@ pub fn prepare_private_sqlite_file(path: &Path) -> io::Result<()> {
     create_private_sqlite_file(path)
 }
 
-/// Hardens the SQLite database file at `path` and best-effort restricts any existing regular
-/// (non-symlink) `-wal` and `-shm` sidecar files.
+/// Hardens the SQLite database file at `path` and any existing regular (non-symlink) `-wal` and
+/// `-shm` sidecar files. Fails if one of them stays open to other users.
 ///
 /// Uses [`private::restrict_existing`], which refuses symlinks and preserves POSIX `fcntl` locks
 /// held by active SQLite connections in this process.
 pub fn harden_sqlite_db_files(path: &Path) -> io::Result<()> {
     private::restrict_existing(path)?;
-    // Best-effort restrict WAL/SHM sidecar files if SQLite created them.
+
     for suffix in ["-wal", "-shm"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
-        let sidecar_path = Path::new(&sidecar);
-        if fs::symlink_metadata(sidecar_path).is_ok_and(|meta| meta.is_file()) {
-            // SQLite may remove a sidecar between the stat and the permission change.
-            drop(private::restrict_existing(sidecar_path));
-        }
+        restrict_sidecar(Path::new(&sidecar))?;
     }
     Ok(())
+}
+
+fn restrict_sidecar(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+
+    match private::restrict_existing(path) {
+        // SQLite may remove a sidecar between the stat and the permission change.
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        restricted => restricted,
+    }
 }
 
 /// Whether other programs also use `dir`, so its permissions must stay intact.

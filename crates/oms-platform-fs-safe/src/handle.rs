@@ -52,6 +52,9 @@ pub(crate) struct RawDirEntry {
     pub(crate) kind: EntryKind,
     pub(crate) size_bytes: u64,
     pub(crate) modified_unix_secs: Option<u64>,
+    /// `false` if parts of the name that are not Unicode were replaced, so that `name` does not
+    /// open this entry.
+    pub(crate) has_exact_name: bool,
 }
 
 /// Converts a Windows `FILETIME` (100-nanosecond ticks since 1601-01-01 UTC) to whole seconds

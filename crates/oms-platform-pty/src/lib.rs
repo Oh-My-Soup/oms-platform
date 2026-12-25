@@ -343,7 +343,7 @@ impl PtySlave {
     /// `stdin`, `stdout`, or `stderr`.
     ///
     /// Returns [`PtyError::UnsupportedPlatform`] on Windows `ConPTY`, where children attach via
-    /// [`PtySlave::spawn_command`] instead of standard handles.
+    /// [`PtySlave::spawn`] instead of standard handles.
     pub fn into_stdio(self) -> Result<Stdio, PtyError> {
         self.0.into_stdio()
     }

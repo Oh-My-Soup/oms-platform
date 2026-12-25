@@ -18,7 +18,7 @@ use std::{
     process::{Command, Stdio},
     ptr,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
@@ -84,9 +84,9 @@ fn resolve_release_pseudo_console() -> Option<ReleasePseudoConsoleFn> {
 
 /// RAII owner of a Windows `ConPTY` `HPCON` pseudoconsole handle.
 ///
-/// Serializes `ResizePseudoConsole`, `ReleasePseudoConsole`, and one-shot extraction for
-/// `ClosePseudoConsole` via `handle` so `ClosePseudoConsole` executes outside the mutex without
-/// racing against resize or blocking drops.
+/// Serializes process creation, `ResizePseudoConsole`, `ReleasePseudoConsole`, and one-shot
+/// extraction for `ClosePseudoConsole` via `handle` so `ClosePseudoConsole` executes outside the
+/// mutex without racing against the others or blocking drops.
 #[derive(Debug)]
 struct ConPtyHandle {
     handle: Mutex<Option<HPCON>>,
@@ -125,28 +125,27 @@ impl ConPtyHandle {
         })
     }
 
-    fn raw_handle(&self) -> Result<HPCON, PtyError> {
+    /// Locks the console and returns its handle, which stays open while the guard is held.
+    fn lock_open(
+        &self,
+        context: &'static str,
+    ) -> Result<(MutexGuard<'_, Option<HPCON>>, HPCON), PtyError> {
         let guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.ok_or_else(|| {
+        let hpc = guard.ok_or_else(|| {
             io_err(
-                "ConPTY handle",
+                context,
                 io::Error::new(ErrorKind::BrokenPipe, "pseudoconsole is already closed"),
             )
-        })
+        })?;
+        Ok((guard, hpc))
     }
 
     fn resize(&self, size: PtySize) -> Result<(), PtyError> {
         let coord = to_coord(size)?;
-        let guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
-        let hpc = guard.ok_or_else(|| {
-            io_err(
-                "ResizePseudoConsole",
-                io::Error::new(ErrorKind::BrokenPipe, "pseudoconsole is already closed"),
-            )
-        })?;
-        // SAFETY: `hpc` is open and protected from concurrent closure while `guard` is held.
+        // Held until the size is stored, so that concurrent calls store theirs in the same order.
+        let (_guard, hpc) = self.lock_open("ResizePseudoConsole")?;
+        // SAFETY: `hpc` is open and protected from concurrent closure while `_guard` is held.
         let hr = unsafe { ResizePseudoConsole(hpc, coord) };
-        drop(guard);
         check_hresult("ResizePseudoConsole", hr)?;
         self.packed_size.store(pack_size(size), Ordering::Relaxed);
         Ok(())
@@ -513,8 +512,9 @@ impl Slave {
         let creation_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
 
         // SAFETY: `app_name`, `cmd_line`, `env_block`, `current_dir`, and `attributes` remain live
-        // for the duration of `CreateProcessW`; passing `app_name` as `lpApplicationName` prevents
-        // current-directory / PATH search; no handles are inherited (`bInheritHandles = 0`).
+        // for the duration of `CreateProcessW`, and `attributes` keeps its `HPCON` open; passing
+        // `app_name` as `lpApplicationName` prevents current-directory / PATH search; no handles
+        // are inherited (`bInheritHandles = 0`).
         let ok = unsafe {
             CreateProcessW(
                 app_name.as_ptr(),
@@ -532,6 +532,9 @@ impl Slave {
         if ok == 0 {
             return Err(io_err("CreateProcessW", io::Error::last_os_error()));
         }
+
+        // Unlocks the console, which `release_or_watch_child` locks again.
+        drop(attributes);
 
         // SAFETY: `CreateProcessW` succeeded and returned fresh process and thread handles.
         let (handle, _thread) = unsafe {
@@ -643,11 +646,17 @@ impl ChildProcess {
 }
 
 /// Pointer-aligned `PROC_THREAD_ATTRIBUTE_LIST` containing the `ConPTY` handle attribute.
-struct ProcThreadAttributes(Vec<usize>);
+///
+/// Holds the lock on the `HPCON`, because the exit of a child on another clone of the slave closes
+/// the pseudoconsole. That has to wait until `CreateProcessW` no longer uses the list.
+struct ProcThreadAttributes<'console> {
+    storage: Vec<usize>,
+    _open_console: MutexGuard<'console, Option<HPCON>>,
+}
 
-impl ProcThreadAttributes {
-    fn new(console: &ConPtyHandle) -> Result<Self, PtyError> {
-        let hpc = console.raw_handle()?;
+impl<'console> ProcThreadAttributes<'console> {
+    fn new(console: &'console ConPtyHandle) -> Result<Self, PtyError> {
+        let (open_console, hpc) = console.lock_open("ConPTY handle")?;
         let mut byte_len: usize = 0;
         // SAFETY: query-only call with null buffer to obtain required byte size.
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut byte_len) };
@@ -671,9 +680,13 @@ impl ProcThreadAttributes {
             ));
         }
 
-        let mut list = Self(storage);
+        let mut list = Self {
+            storage,
+            _open_console: open_console,
+        };
         // SAFETY: `list` is initialized for one attribute; `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`
-        // accepts the `HPCON` value directly as `lpValue` and `console` outlives the list.
+        // accepts the `HPCON` value directly as `lpValue`, and the lock in `list` keeps `hpc` open
+        // for as long as the list exists.
         let updated = unsafe {
             UpdateProcThreadAttribute(
                 list.as_mut_ptr(),
@@ -695,11 +708,11 @@ impl ProcThreadAttributes {
     }
 
     const fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.0.as_mut_ptr().cast()
+        self.storage.as_mut_ptr().cast()
     }
 }
 
-impl Drop for ProcThreadAttributes {
+impl Drop for ProcThreadAttributes<'_> {
     fn drop(&mut self) {
         // SAFETY: `self` was initialized by `InitializeProcThreadAttributeList` and is deleted once.
         unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
@@ -817,6 +830,20 @@ mod tests {
             text.contains("oms-conpty-pre24h2-ok"),
             "expected pre-24H2 watcher output before EOF, got {text:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_console_stays_open_while_a_spawn_uses_it() -> Result<(), PtyError> {
+        let (_master, slave) = open_pty(PtySize::default())?;
+        let is_locked = || slave.console.handle.try_lock().is_err();
+
+        let attributes = ProcThreadAttributes::new(&slave.console)?;
+        // `close_now`, which another child's exit can call at any time, needs this lock.
+        assert!(is_locked());
+
+        drop(attributes);
+        assert!(!is_locked());
         Ok(())
     }
 }

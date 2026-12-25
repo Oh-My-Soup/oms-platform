@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use super::{MASTER_KEY_LEN, MasterKeyBytes, MasterKeyStore, VaultError, entry_file_name};
 use crate::{data_home, private, sync_directory};
@@ -212,7 +212,7 @@ impl PrivateFileKeyStore {
         &self,
         path: &Path,
         max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, VaultError> {
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
         if !self.verify_existing_dir()? {
             return Ok(None);
         }
@@ -235,19 +235,20 @@ impl PrivateFileKeyStore {
         let read_limit = u64::try_from(max_bytes)
             .unwrap_or(u64::MAX)
             .saturating_add(1);
-        let mut buffer = Vec::with_capacity(max_bytes.min(1024));
+        let mut buffer = Zeroizing::new(Vec::with_capacity(max_bytes.min(1024)));
         file.take(read_limit)
             .read_to_end(&mut buffer)
             .map_err(|source| VaultError::Io {
                 context: "read vault key file",
                 source,
             })?;
+
         if buffer.len() > max_bytes {
-            buffer.zeroize();
             return Err(VaultError::InvalidKeyMaterial {
                 reason: "vault key file exceeds maximum permitted byte length",
             });
         }
+
         Ok(Some(buffer))
     }
 
@@ -343,12 +344,11 @@ impl PrivateFileKeyStore {
 impl MasterKeyStore for PrivateFileKeyStore {
     fn load_key(&self, service: &str, account: &str) -> Result<Option<MasterKeyBytes>, VaultError> {
         let path = self.key_path(service, account)?;
-        let Some(mut bytes) = self.read_private_blob(&path, MASTER_KEY_LEN)? else {
+        let Some(bytes) = self.read_private_blob(&path, MASTER_KEY_LEN)? else {
             return Ok(None);
         };
-        let key = MasterKeyBytes::from_slice(&bytes);
-        bytes.zeroize();
-        key.map(Some)
+
+        MasterKeyBytes::from_slice(&bytes).map(Some)
     }
 
     fn store_key(
