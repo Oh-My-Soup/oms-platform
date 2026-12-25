@@ -9,7 +9,7 @@
 
 mod prefilter;
 
-use self::prefilter::LiteralFilter;
+use self::prefilter::{DescendantScope, LiteralFilter};
 use crate::path::MAX_PATH_BYTES;
 
 /// Maximum UTF-8 byte length accepted for a glob pattern.
@@ -149,133 +149,12 @@ impl CompiledGlob {
     }
 }
 
-/// Precomputed literal path prefix of a negated, non-basename rule used to decide whether an
-/// excluded directory can possibly contain a re-included descendant without descending into
-/// unrelated excluded trees (such as `node_modules/` or `build/`).
-#[derive(Debug, Clone)]
-struct DescendantScope {
-    leading_literals: Vec<String>,
-    total_segments: usize,
-    has_globstar_tail: bool,
-}
-
-impl DescendantScope {
-    fn parse(core_pattern: &str) -> Option<Self> {
-        let mut leading_literals = Vec::new();
-        let mut seen_wildcard = false;
-        let mut has_globstar_tail = false;
-        let mut total_segments: usize = 0;
-
-        let mut chars = core_pattern.chars().peekable();
-        let mut seg_literal = String::new();
-        let mut seg_has_wildcard = false;
-        let mut seg_has_globstar = false;
-
-        let finish_segment = |literal: &mut String,
-                              has_wildcard: &mut bool,
-                              has_globstar: &mut bool,
-                              leading: &mut Vec<String>,
-                              seen_wild: &mut bool,
-                              globstar_tail: &mut bool,
-                              count: &mut usize| {
-            *count = count.saturating_add(1);
-            if *has_wildcard {
-                *seen_wild = true;
-                if *has_globstar {
-                    *globstar_tail = true;
-                }
-            } else if !*seen_wild {
-                leading.push(std::mem::take(literal));
-            }
-            literal.clear();
-            *has_wildcard = false;
-            *has_globstar = false;
-        };
-
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' => {
-                    if let Some(escaped) = chars.next()
-                        && !seen_wildcard
-                        && !seg_has_wildcard
-                    {
-                        seg_literal.push(escaped);
-                    }
-                }
-                '/' => {
-                    finish_segment(
-                        &mut seg_literal,
-                        &mut seg_has_wildcard,
-                        &mut seg_has_globstar,
-                        &mut leading_literals,
-                        &mut seen_wildcard,
-                        &mut has_globstar_tail,
-                        &mut total_segments,
-                    );
-                }
-                '*' => {
-                    seg_has_wildcard = true;
-                    if chars.peek() == Some(&'*') {
-                        seg_has_globstar = true;
-                    }
-                }
-                '?' | '[' | '{' | '}' => {
-                    seg_has_wildcard = true;
-                }
-                literal => {
-                    if !seen_wildcard && !seg_has_wildcard {
-                        seg_literal.push(literal);
-                    }
-                }
-            }
-        }
-
-        finish_segment(
-            &mut seg_literal,
-            &mut seg_has_wildcard,
-            &mut seg_has_globstar,
-            &mut leading_literals,
-            &mut seen_wildcard,
-            &mut has_globstar_tail,
-            &mut total_segments,
-        );
-
-        if leading_literals.is_empty() {
-            return None;
-        }
-        Some(Self {
-            leading_literals,
-            total_segments,
-            has_globstar_tail,
-        })
-    }
-
-    fn may_match_descendant_of(&self, dir_rel_path: &str) -> bool {
-        if dir_rel_path.is_empty() {
-            return false;
-        }
-        let mut dir_depth: usize = 0;
-        for (index, dir_segment) in dir_rel_path.split('/').enumerate() {
-            dir_depth = dir_depth.saturating_add(1);
-            if let Some(expected_literal) = self.leading_literals.get(index)
-                && dir_segment != expected_literal
-            {
-                return false;
-            }
-        }
-        if dir_depth < self.leading_literals.len() {
-            return true;
-        }
-        if self.has_globstar_tail {
-            return true;
-        }
-        dir_depth < self.total_segments
-    }
-}
-
 /// Fast-path matcher for common `.gitignore` / exclude rules (`bin`, `*.suo`, `~$*`, etc.) that
-/// executes in 1 budget step via direct string checks, falling back to [`GlobNfa`] only for
-/// character classes, brace alternations, `?`, `**`, or multi-wildcard patterns.
+/// executes via direct string checks, falling back to [`GlobNfa`] only for character classes,
+/// brace alternations, `?`, `**`, or multi-wildcard patterns.
+///
+/// Full-string scans (`Contains` and multi-segment `/` checks) charge `target.len()` to
+/// [`MatchBudget`] so hostile long paths cannot bypass [`MAX_GLOB_MATCH_STEPS`] (`CS-37`).
 #[derive(Debug, Clone)]
 enum RuleMatcher {
     Exact(String),
@@ -385,20 +264,44 @@ impl RuleMatcher {
         scratch: &mut GlobScratch,
         budget: &mut MatchBudget,
     ) -> Result<bool, MatchBudgetExceeded> {
+        let single_segment_ok = |budget: &mut MatchBudget| -> Result<bool, MatchBudgetExceeded> {
+            if target_is_single_segment {
+                return Ok(true);
+            }
+            budget.consume(target.len())?;
+            Ok(!target.contains('/'))
+        };
         match self {
             Self::Exact(literal) => Ok(target == literal),
-            Self::AnyNonSlash => Ok(target_is_single_segment || !target.contains('/')),
-            Self::Suffix(suffix) => Ok((target_is_single_segment || !target.contains('/'))
-                && target.ends_with(suffix.as_str())),
-            Self::Prefix(prefix) => Ok((target_is_single_segment || !target.contains('/'))
-                && target.starts_with(prefix.as_str())),
-            Self::PrefixSuffix { prefix, suffix } => Ok((target_is_single_segment
-                || !target.contains('/'))
-                && target.len() >= prefix.len().saturating_add(suffix.len())
-                && target.starts_with(prefix.as_str())
-                && target.ends_with(suffix.as_str())),
-            Self::Contains(needle) => Ok((target_is_single_segment || !target.contains('/'))
-                && target.contains(needle.as_str())),
+            Self::AnyNonSlash => single_segment_ok(budget),
+            Self::Suffix(suffix) => {
+                if !target.ends_with(suffix.as_str()) {
+                    return Ok(false);
+                }
+                single_segment_ok(budget)
+            }
+            Self::Prefix(prefix) => {
+                if !target.starts_with(prefix.as_str()) {
+                    return Ok(false);
+                }
+                single_segment_ok(budget)
+            }
+            Self::PrefixSuffix { prefix, suffix } => {
+                if target.len() < prefix.len().saturating_add(suffix.len())
+                    || !target.starts_with(prefix.as_str())
+                    || !target.ends_with(suffix.as_str())
+                {
+                    return Ok(false);
+                }
+                single_segment_ok(budget)
+            }
+            Self::Contains(needle) => {
+                if !single_segment_ok(budget)? {
+                    return Ok(false);
+                }
+                budget.consume(target.len())?;
+                Ok(target.contains(needle.as_str()))
+            }
             Self::Nfa(nfa) => nfa.is_match_with_budget(target, scratch, budget),
         }
     }
@@ -581,7 +484,7 @@ impl GlobNfa {
         scratch: &mut GlobScratch,
         budget: &mut MatchBudget,
     ) -> Result<bool, MatchBudgetExceeded> {
-        if !self.prefilter.may_match(text) {
+        if !self.prefilter.may_match_with_budget(text, budget)? {
             return Ok(false);
         }
         let num_states = self.states.len();

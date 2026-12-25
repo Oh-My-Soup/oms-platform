@@ -806,4 +806,86 @@ mod tests {
         assert_eq!(recorder.items.len(), MAX_WALK_PROBLEMS);
         assert_eq!(recorder.omitted, 17);
     }
+
+    #[test]
+    fn walk_confined_from_with_budget_stops_on_max_match_steps_for_infix_and_contains_rules() {
+        use std::{
+            fmt::Write as _,
+            fs,
+            path::PathBuf,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                drop(fs::remove_dir_all(&self.0));
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let make_temp = |label: &str| {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "oms-fs-safe-walk-unit-{label}-{}-{id}",
+                std::process::id()
+            ));
+            drop(fs::remove_dir_all(&dir));
+            fs::create_dir_all(&dir).unwrap();
+            TempDirGuard(dir)
+        };
+
+        // 1. Hostile globstar infix rules (`/**/?aaaa...a?`) over a nested path must charge
+        //    `text.len()` before searching for `infix` so a small step budget stops with
+        //    `MaxMatchSteps` (whereas unbudgeted infix scanning would only consume ~100 steps).
+        let ws_infix = make_temp("infix-budget");
+        let deep = ws_infix
+            .0
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        fs::create_dir_all(&deep).unwrap();
+        let mut infix_rules = String::new();
+        for idx in 0..12_usize {
+            writeln!(infix_rules, "/**/?aaaaaaaabaaaaaaaaaaaaaa_{idx:02}?").unwrap();
+        }
+        fs::write(ws_infix.0.join(".gitignore"), &infix_rules).unwrap();
+        for idx in 0..10_usize {
+            fs::write(deep.join(format!("aaaaaaaaaaaaaaaa_{idx:02}.txt")), b"x").unwrap();
+        }
+        let infix_root = SafeDir::open(&ws_infix.0).unwrap();
+        let infix_report =
+            walk_confined_from_with_budget(&infix_root, "", &WalkConfig::default(), 2_000).unwrap();
+        assert!(infix_report.truncated);
+        assert_eq!(
+            infix_report.limit_reason,
+            Some(WalkLimitReason::MaxMatchSteps)
+        );
+
+        // 2. `RuleMatcher::Contains` (`*needle*`) must also charge `target.len()` against the
+        //    step budget before scanning long filenames.
+        let ws_contains = make_temp("contains-budget");
+        let mut contains_rules = String::new();
+        for idx in 0..12_usize {
+            writeln!(contains_rules, "*aaaaaaaabaaaaaaaaaaaaaa_{idx:02}*").unwrap();
+        }
+        fs::write(ws_contains.0.join(".gitignore"), &contains_rules).unwrap();
+        let long_stem = "a".repeat(80);
+        for idx in 0..10_usize {
+            fs::write(
+                ws_contains.0.join(format!("{long_stem}_{idx:02}.txt")),
+                b"x",
+            )
+            .unwrap();
+        }
+        let contains_root = SafeDir::open(&ws_contains.0).unwrap();
+        let contains_report =
+            walk_confined_from_with_budget(&contains_root, "", &WalkConfig::default(), 2_000)
+                .unwrap();
+        assert!(contains_report.truncated);
+        assert_eq!(
+            contains_report.limit_reason,
+            Some(WalkLimitReason::MaxMatchSteps)
+        );
+    }
 }
