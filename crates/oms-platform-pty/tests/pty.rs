@@ -229,6 +229,27 @@ fn pty_slave_into_stdio_triplet_attaches_std_command() {
 
 #[cfg(unix)]
 #[test]
+fn pty_slave_spawns_the_same_std_command_again() {
+    use std::process::Command;
+
+    // `/dev/tty` only opens in a process with a controlling terminal.
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", ": </dev/tty && printf 'reuse-ok'"]);
+
+    for _ in 0..2 {
+        let (mut master, slave) = open_pty(PtySize::default()).unwrap().into_parts();
+        let mut child = slave.spawn_command(&mut command).unwrap();
+        let mut output = String::new();
+        master.read_to_string(&mut output).unwrap();
+        let status = child.wait().unwrap();
+
+        assert!(status.success(), "unexpected status: {status:?}");
+        assert_eq!(output, "reuse-ok");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn pty_descriptors_do_not_leak_across_unrelated_child_exec() {
     use std::process::{Command, Stdio};
 

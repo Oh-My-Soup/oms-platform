@@ -440,7 +440,12 @@ impl Slave {
         // (`setsid` and `ioctl(TIOCSCTTY)`).
         unsafe {
             command.pre_exec(|| {
-                if libc::setsid() == -1 {
+                // A reused `Command` also runs the callback of its last spawn, which has already
+                // made the child a session leader, so `setsid` fails with `EPERM`. For any other
+                // cause of that error, `TIOCSCTTY` fails too.
+                if libc::setsid() == -1
+                    && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                {
                     return Err(io::Error::last_os_error());
                 }
                 if set_controlling_tty(0) == -1 {

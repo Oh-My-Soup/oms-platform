@@ -800,3 +800,45 @@ fn prefer_os_keychain_fails_closed_on_concurrent_pin_mismatch_and_tampered_marke
         Err(VaultError::InsecureStorage { .. })
     ));
 }
+
+#[test]
+fn prefer_os_keychain_refuses_its_key_once_another_process_pinned_private_files() {
+    let _guard = lock_script_exec();
+    let dir = TempDir::new().unwrap();
+    let fallback_dir = dir.path().join("fallback");
+    let keychain_data = dir.path().join("keychain.hex");
+    let script = write_stateful_fake_secret_tool(dir.path(), &keychain_data).unwrap();
+    let open = |policy, has_keychain: bool| {
+        OsKeychainKeyStore::new_with_os_opener(policy, Some(fallback_dir.clone()), |_| {
+            if !has_keychain {
+                return Err(VaultError::KeychainUnavailable {
+                    reason: "no D-Bus session".to_owned(),
+                });
+            }
+            Ok(ActiveBackend::LinuxSecretTool(LinuxSecretToolBackend {
+                executable: script.clone(),
+            }))
+        })
+        .unwrap()
+    };
+
+    // This policy stores a key in the keychain without recording the backend.
+    open(VaultPolicy::RequireOsKeychain, true)
+        .load_or_create_key("oms.auth", "primary")
+        .unwrap();
+
+    let prefer = VaultPolicy::PreferOsKeychainWithFileFallback;
+    let keychain_store = open(prefer, true);
+    open(prefer, false)
+        .load_or_create_key("oms.auth", "primary")
+        .unwrap();
+
+    assert!(matches!(
+        keychain_store.load_key("oms.auth", "primary"),
+        Err(VaultError::InsecureStorage { .. })
+    ));
+    assert!(matches!(
+        keychain_store.load_or_create_key("oms.auth", "primary"),
+        Err(VaultError::InsecureStorage { .. })
+    ));
+}

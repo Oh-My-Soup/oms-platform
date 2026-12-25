@@ -299,7 +299,10 @@ impl OsKeychainKeyStore {
         }
     }
 
-    fn ensure_marker_consistent_locked(&self) -> Result<Option<VaultBackendKind>, VaultError> {
+    /// The recorded backend. Fails if it is not the kind that this store uses.
+    ///
+    /// A caller that writes something because of the result must hold the vault lock.
+    fn ensure_marker_consistent(&self) -> Result<Option<VaultBackendKind>, VaultError> {
         let Some(marker_store) = &self.marker_store else {
             return Ok(None);
         };
@@ -355,18 +358,17 @@ fn resolve_os_lock_dir(backend: &ActiveBackend, fallback_dir: Option<PathBuf>) -
 impl MasterKeyStore for OsKeychainKeyStore {
     fn load_key(&self, service: &str, account: &str) -> Result<Option<MasterKeyBytes>, VaultError> {
         let loaded = self.load_key_raw(service, account)?;
-        if loaded.is_some()
-            && let Some(marker_store) = &self.marker_store
-        {
-            let marker_path = marker_store
-                .root_dir()
-                .join(marker::BACKEND_MARKER_FILE_NAME);
-            if !marker_path.exists() {
-                let _vault_lock = acquire_vault_lock(self.lock_dir.as_deref())?;
-                let recorded = self.ensure_marker_consistent_locked()?;
-                self.persist_marker_if_needed_locked(recorded)?;
-            }
+        if loaded.is_none() || self.marker_store.is_none() {
+            return Ok(loaded);
         }
+
+        // Another process can have recorded the other backend after this store was opened.
+        if self.ensure_marker_consistent()?.is_none() {
+            let _vault_lock = acquire_vault_lock(self.lock_dir.as_deref())?;
+            let recorded = self.ensure_marker_consistent()?;
+            self.persist_marker_if_needed_locked(recorded)?;
+        }
+
         Ok(loaded)
     }
 
@@ -379,7 +381,7 @@ impl MasterKeyStore for OsKeychainKeyStore {
         validate_identifier("service", service)?;
         validate_identifier("account", account)?;
         let _vault_lock = acquire_vault_lock(self.lock_dir.as_deref())?;
-        let recorded = self.ensure_marker_consistent_locked()?;
+        let recorded = self.ensure_marker_consistent()?;
         self.store_key_raw(service, account, key)?;
         self.persist_marker_if_needed_locked(recorded)
     }
@@ -397,7 +399,7 @@ impl MasterKeyStore for OsKeychainKeyStore {
             return Ok(existing);
         }
         let _vault_lock = acquire_vault_lock(self.lock_dir.as_deref())?;
-        let recorded = self.ensure_marker_consistent_locked()?;
+        let recorded = self.ensure_marker_consistent()?;
         if let Some(existing) = self.load_key_raw(service, account)? {
             self.persist_marker_if_needed_locked(recorded)?;
             return Ok(existing);
@@ -412,7 +414,7 @@ impl MasterKeyStore for OsKeychainKeyStore {
         validate_identifier("service", service)?;
         validate_identifier("account", account)?;
         let _vault_lock = acquire_vault_lock(self.lock_dir.as_deref())?;
-        let recorded = self.ensure_marker_consistent_locked()?;
+        let recorded = self.ensure_marker_consistent()?;
         let rotated = MasterKeyBytes::generate()?;
         self.store_key_raw(service, account, &rotated)?;
         self.persist_marker_if_needed_locked(recorded)?;

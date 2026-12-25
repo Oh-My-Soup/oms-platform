@@ -100,8 +100,9 @@ impl GlobScratch {
 /// - `\x`: literal escape of special character `x`
 /// - `!pattern`: leading negation (returns `true` iff `rel_path` does NOT match `pattern`)
 ///
-/// Fails closed (returns `false`) on malformed syntax (unclosed `[` or `{`, stray `}`, trailing
-/// `\`, empty `"!"`) or inputs exceeding safety bounds (`4096` bytes).
+/// Fails closed (returns `false`, also for `!pattern`) on malformed syntax (unclosed `[` or `{`,
+/// stray `}`, trailing `\`, empty `"!"`), inputs exceeding safety bounds (`4096` bytes), or a match
+/// that takes more than [`MAX_GLOB_MATCH_STEPS`] steps.
 #[must_use]
 pub fn glob_match(pattern: &str, rel_path: &str) -> bool {
     let Some(compiled) = CompiledGlob::parse(pattern) else {
@@ -140,12 +141,11 @@ impl CompiledGlob {
         if rel_path.len() > MAX_PATH_BYTES {
             return false;
         }
-        let positive_match = self.nfa.is_match(rel_path);
-        if self.negated {
-            !positive_match
-        } else {
-            positive_match
-        }
+
+        // Without a result, `!` must not turn "not known to match" into a match.
+        self.nfa
+            .is_match(rel_path)
+            .is_ok_and(|positive_match| positive_match != self.negated)
     }
 }
 
@@ -386,11 +386,10 @@ impl ExcludeRule {
         scratch: &mut GlobScratch,
         budget: &mut MatchBudget,
     ) -> Result<bool, MatchBudgetExceeded> {
-        budget.consume(1)?;
+        // One step pays for looking at up to `MAX_PATH_BYTES`. The walk opens one name at a time,
+        // so it reaches longer paths.
+        budget.consume(rel_path.len().div_ceil(MAX_PATH_BYTES).max(1))?;
         if self.dir_only && !is_dir {
-            return Ok(false);
-        }
-        if rel_path.len() > MAX_PATH_BYTES {
             return Ok(false);
         }
         let scoped_path = match self.base_prefix.as_deref() {
@@ -457,7 +456,7 @@ impl GlobNfa {
         let chars: Vec<char> = pattern.chars().collect();
         let mut states = Vec::with_capacity(chars.len().saturating_mul(2).clamp(8, 256));
         let mut cursor = 0_usize;
-        let (start, exit) = parse_sequence(&chars, &mut cursor, false, 0, &mut states)?;
+        let (start, exit, _) = parse_sequence(&chars, &mut cursor, false, true, 0, &mut states)?;
         if cursor != chars.len() {
             return None;
         }
@@ -471,11 +470,10 @@ impl GlobNfa {
         })
     }
 
-    fn is_match(&self, text: &str) -> bool {
+    fn is_match(&self, text: &str) -> Result<bool, MatchBudgetExceeded> {
         let mut scratch = GlobScratch::default();
         let mut budget = MatchBudget::new(MAX_GLOB_MATCH_STEPS);
         self.is_match_with_budget(text, &mut scratch, &mut budget)
-            .unwrap_or(false)
     }
 
     fn is_match_with_budget(
@@ -607,16 +605,18 @@ fn patch_jump(states: &mut [State], state_id: usize, target: usize) -> Option<()
     Some(())
 }
 
+/// Parses until the end of the pattern or of a brace alternative into the entry, the exit, and
+/// whether what follows is at a segment boundary.
 fn parse_sequence(
     chars: &[char],
     cursor: &mut usize,
     stop_at_brace_delim: bool,
+    mut at_segment_boundary: bool,
     brace_depth: usize,
     states: &mut Vec<State>,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     let mut head_entry: Option<usize> = None;
     let mut tail_exit: Option<usize> = None;
-    let mut at_segment_boundary = true;
 
     while let Some(&ch) = chars.get(*cursor) {
         if stop_at_brace_delim && matches!(ch, ',' | '}') {
@@ -649,10 +649,7 @@ fn parse_sequence(
                 let (entry, exit) = parse_class(chars, cursor, states)?;
                 (entry, exit, false)
             }
-            '{' => {
-                let (entry, exit) = parse_brace(chars, cursor, brace_depth, states)?;
-                (entry, exit, false)
-            }
+            '{' => parse_brace(chars, cursor, at_segment_boundary, brace_depth, states)?,
             literal => {
                 *cursor = cursor.checked_add(1)?;
                 let (entry, exit) = emit_literal(states, literal)?;
@@ -670,10 +667,10 @@ fn parse_sequence(
     }
 
     if let (Some(entry), Some(exit)) = (head_entry, tail_exit) {
-        Some((entry, exit))
+        Some((entry, exit, at_segment_boundary))
     } else {
         let empty = push_state(states, State::Jump { target: 0 })?;
-        Some((empty, empty))
+        Some((empty, empty, at_segment_boundary))
     }
 }
 
@@ -853,12 +850,15 @@ fn parse_class(
     Some((entry, exit))
 }
 
+/// Parses `{a,b}` into its entry, its exit, and whether every alternative ends at a segment
+/// boundary, so that a `**/` after the group is at one too.
 fn parse_brace(
     chars: &[char],
     cursor: &mut usize,
+    at_segment_boundary: bool,
     brace_depth: usize,
     states: &mut Vec<State>,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     if brace_depth >= MAX_BRACE_DEPTH {
         return None;
     }
@@ -867,9 +867,12 @@ fn parse_brace(
     *cursor = cursor.checked_add(1)?;
 
     let mut alternatives = Vec::new();
+    let mut ends_at_boundary = true;
     loop {
-        let alt = parse_sequence(chars, cursor, true, next_depth, states)?;
-        alternatives.push(alt);
+        let (alt_entry, alt_exit, alt_boundary) =
+            parse_sequence(chars, cursor, true, at_segment_boundary, next_depth, states)?;
+        alternatives.push((alt_entry, alt_exit));
+        ends_at_boundary &= alt_boundary;
         match chars.get(*cursor) {
             Some(',') => {
                 *cursor = cursor.checked_add(1)?;
@@ -898,5 +901,5 @@ fn parse_brace(
         };
     }
 
-    Some((entry?, exit))
+    Some((entry?, exit, ends_at_boundary))
 }

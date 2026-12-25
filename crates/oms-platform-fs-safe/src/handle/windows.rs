@@ -459,6 +459,7 @@ impl DirHandle {
                 0
             },
             modified_unix_secs: entry.modified_unix_secs,
+            has_exact_name: entry.has_exact_name,
         })
     }
 }
@@ -689,6 +690,7 @@ fn volume_has_streams(handle: &OwnedHandle) -> io::Result<bool> {
 /// One record of a directory listing.
 struct RawEntry {
     name: String,
+    has_exact_name: bool,
     attributes: u32,
     /// The reparse tag, which Windows returns in place of the size of the extended attributes.
     tag: u32,
@@ -705,8 +707,11 @@ impl RawEntry {
         let write_time = record
             .get(offset_of!(FILE_FULL_DIR_INFO, LastWriteTime)..)?
             .first_chunk()?;
+        let units = read_units(record, offset_of!(FILE_FULL_DIR_INFO, FileName), length)?;
+        let name = String::from_utf16_lossy(&units);
         Some(Self {
-            name: read_name(record, offset_of!(FILE_FULL_DIR_INFO, FileName), length)?,
+            has_exact_name: name.encode_utf16().eq(units),
+            name,
             attributes: read_u32(record, offset_of!(FILE_FULL_DIR_INFO, FileAttributes))?,
             tag: read_u32(record, offset_of!(FILE_FULL_DIR_INFO, EaSize))?,
             size_bytes: u64::from_ne_bytes(*size),
@@ -751,10 +756,15 @@ fn read_u32(record: &[u8], offset: usize) -> Option<u32> {
 /// A name of `length` bytes. As on Unix, a part that is not Unicode is replaced: such a name can
 /// be seen but not opened.
 fn read_name(record: &[u8], offset: usize, length: u32) -> Option<String> {
+    Some(String::from_utf16_lossy(&read_units(
+        record, offset, length,
+    )?))
+}
+
+fn read_units(record: &[u8], offset: usize, length: u32) -> Option<Vec<u16>> {
     let bytes = record.get(offset..)?.get(..usize::try_from(length).ok()?)?;
     let (units, _) = bytes.as_chunks();
-    let units: Vec<u16> = units.iter().map(|unit| u16::from_ne_bytes(*unit)).collect();
-    Some(String::from_utf16_lossy(&units))
+    Some(units.iter().map(|unit| u16::from_ne_bytes(*unit)).collect())
 }
 
 fn malformed(full_path: &str) -> FsSafeError {

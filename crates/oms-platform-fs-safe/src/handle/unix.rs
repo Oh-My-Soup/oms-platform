@@ -620,6 +620,7 @@ fn read_dir_fd_bounded(
         }
 
         let name = OsStr::from_bytes(name_bytes).to_string_lossy().into_owned();
+        let has_exact_name = name.as_bytes() == name_bytes;
         let entry_label = if path_label.is_empty() {
             name.clone()
         } else {
@@ -640,6 +641,7 @@ fn read_dir_fd_bounded(
             kind: stat.kind,
             size_bytes,
             modified_unix_secs: stat.modified_unix_secs,
+            has_exact_name,
         });
     }
 
