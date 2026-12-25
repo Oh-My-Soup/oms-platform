@@ -10,7 +10,8 @@ pub(crate) fn run(name: &str, args: &[String]) -> bool {
         "sysv-ipc" => sysv_ipc(),
         "scheduling-priority" => scheduling_priority(args),
         "fork-in-new-group" => fork_in_new_group(),
-        "relay-fork-in-new-group" => relay_fork_in_new_group(),
+        "relay-fork-in-new-group" => relay_fork_in_new_group(false),
+        "relay-fork-in-new-group-live-leader" => relay_fork_in_new_group(true),
         "pthread-exit-in-new-group" => pthread_exit_in_new_group(),
         _ => return false,
     }
@@ -328,9 +329,10 @@ fn fork_in_new_group() {
 
 /// Start a relay-forking chain in its own process group where EVERY member (including the group
 /// leader) immediately forks a successor and calls `_exit(0)`, so no stationary process remains
-/// in `/proc`. The session leader exits right after signalling readiness so the caller can also
-/// exercise post-reap cleanup.
-fn relay_fork_in_new_group() {
+/// in `/proc`. When `keep_leader_alive` is `false`, the session leader exits right after
+/// signalling readiness; when `true`, the session leader stays alive so callers can exercise
+/// live-leader `kill_tree` cleanup.
+fn relay_fork_in_new_group(keep_leader_alive: bool) {
     use std::io::Write as _;
 
     // SAFETY: single-threaded helper process; child performs only basic syscalls and `_exit`.
@@ -360,6 +362,9 @@ fn relay_fork_in_new_group() {
         }
         // SAFETY: `_exit` ends the final relay process immediately.
         unsafe { libc::_exit(0) };
+    }
+    if keep_leader_alive {
+        std::thread::sleep(std::time::Duration::from_secs(4));
     }
 }
 
