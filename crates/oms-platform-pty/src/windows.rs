@@ -70,7 +70,7 @@ fn resolve_release_pseudo_console() -> Option<ReleasePseudoConsoleFn> {
         }
         // SAFETY: `module` is the live `kernel32.dll` module handle and the symbol name is
         // statically NUL-terminated ASCII.
-        let proc = unsafe { GetProcAddress(module, b"ReleasePseudoConsole\0".as_ptr()) }?;
+        let proc = unsafe { GetProcAddress(module, c"ReleasePseudoConsole".as_ptr().cast()) }?;
         // SAFETY: `ReleasePseudoConsole` in `kernel32.dll` has the exact Win32 ABI
         // `unsafe extern "system" fn(HPCON) -> HRESULT`.
         let func = unsafe {
@@ -202,7 +202,7 @@ impl ConPtyHandle {
             thread::Builder::new()
                 .name("oms-conpty-eof".to_owned())
                 .spawn(move || {
-                    watch_child_exit_and_close(weak_console, &dup_child, &cancel_event);
+                    watch_child_exit_and_close(&weak_console, &dup_child, &cancel_event);
                 }),
         );
     }
@@ -255,7 +255,7 @@ impl Drop for ConPtyHandle {
 }
 
 fn watch_child_exit_and_close(
-    weak_console: Weak<ConPtyHandle>,
+    weak_console: &Weak<ConPtyHandle>,
     dup_child: &OwnedHandle,
     cancel_event: &OwnedHandle,
 ) {
