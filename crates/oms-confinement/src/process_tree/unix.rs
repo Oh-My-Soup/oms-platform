@@ -6,12 +6,12 @@ use std::io;
 
 use tokio::process::{Child, Command};
 
+#[cfg(target_os = "linux")]
+use super::linux_session;
 #[cfg(target_os = "macos")]
 use super::macos::group_has_running_member;
 #[cfg(target_os = "macos")]
 pub(super) use super::macos::is_running;
-#[cfg(target_os = "linux")]
-use super::session;
 #[cfg(target_os = "macos")]
 use crate::macos::SandboxedTree;
 
@@ -74,7 +74,25 @@ impl Tree {
         kill_process_group(self.leader_pid)?;
         #[cfg(target_os = "linux")]
         if self.leads_session {
-            session::kill_session(self.leader_pid, leader_reaped)?;
+            linux_session::kill_session(self.leader_pid, leader_reaped)?;
+        }
+        Ok(())
+    }
+
+    /// Re-run Linux session cleanup after the leader has been reaped so `fcntl(F_SETOWN)` can
+    /// verify that no relay-forking descendant survived the pre-reap pass.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::unused_self,
+            reason = "post-reap session verification applies only on Linux"
+        )
+    )]
+    pub(super) fn finish_kill_after_reap(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.leads_session {
+            linux_session::kill_session(self.leader_pid, true)?;
         }
         Ok(())
     }
@@ -149,7 +167,7 @@ pub fn kill_process_group(leader_pid: u32) -> io::Result<()> {
 pub(super) fn is_running(pid: u32) -> bool {
     fs::read(format!("/proc/{pid}/stat"))
         .ok()
-        .and_then(|bytes| session::parse_stat(&bytes))
+        .and_then(|bytes| linux_session::parse_stat(&bytes))
         .is_some_and(|stat| !stat.dead)
 }
 

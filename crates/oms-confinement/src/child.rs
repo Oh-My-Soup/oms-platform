@@ -101,8 +101,7 @@ impl ConfinedChild {
     /// Always kills the tree once (even if `wait()`/`try_wait()` already reaped the leader child),
     /// and remains idempotent across subsequent calls.
     pub async fn kill_tree(&mut self) -> io::Result<ExitStatus> {
-        self.start_kill_tree()?;
-        self.wait().await
+        self.tree.kill_even_if_reaped().await
     }
 }
 
