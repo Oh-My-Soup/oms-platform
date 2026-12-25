@@ -27,7 +27,9 @@ pub use self::unix::user_name;
 pub use self::windows::user_name;
 pub use self::{
     atomic_file::{TEMP_FILE_PREFIX, replace_public_file},
-    directories::{config_home, data_home, home_dir},
+    directories::{
+        PROGRAM_DIR_NAMES, SHARED_DIR_NAME, config_home, data_home, home_dir, oms_dir_names,
+    },
     paths::{canonicalize, rename, shell_path, sync_directory},
     termination::Termination,
 };

@@ -240,7 +240,7 @@ impl OsKeychainKeyStore {
                         reason: "unable to determine user data directory for Windows DPAPI vault"
                             .to_owned(),
                     })?
-                    .join("oms")
+                    .join(crate::SHARED_DIR_NAME)
                     .join("vault-dpapi"),
             };
             Ok(ActiveBackend::WindowsDpapi(WindowsDpapiBackend::new(dir)))
@@ -348,7 +348,8 @@ fn resolve_os_lock_dir(backend: &ActiveBackend, fallback_dir: Option<PathBuf>) -
     #[cfg(not(windows))]
     let _ = backend;
 
-    fallback_dir.or_else(|| crate::data_home().map(|base| base.join("oms").join("vault")))
+    fallback_dir
+        .or_else(|| crate::data_home().map(|base| base.join(crate::SHARED_DIR_NAME).join("vault")))
 }
 
 impl MasterKeyStore for OsKeychainKeyStore {
