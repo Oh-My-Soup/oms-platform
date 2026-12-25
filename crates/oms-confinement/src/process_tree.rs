@@ -1,9 +1,9 @@
 //! Children that are the root of their own process tree, and the kill of that whole tree.
 
+#[cfg(target_os = "linux")]
+mod linux_session;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "linux")]
-mod session;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -183,8 +183,32 @@ impl ProcessTree {
     ///
     /// Returns without waiting if the kill failed.
     pub async fn kill(&mut self) -> io::Result<ExitStatus> {
+        let was_live = self.leader.id().is_some();
         self.start_kill()?;
-        self.wait().await
+        let status = self.wait().await?;
+        if was_live {
+            self.tree.finish_kill_after_reap()?;
+        }
+        Ok(status)
+    }
+
+    /// Kill the whole tree (even if the leader was already reaped) and wait for the leader.
+    ///
+    /// On Linux, when the leader was still live at the start of the call, runs a post-reap
+    /// session verification pass once `wait()` has reaped the leader so `fcntl(F_SETOWN)` can
+    /// confirm no relay-forking descendant survived.
+    ///
+    /// # Errors
+    ///
+    /// Returns without waiting if the initial kill failed, or returns any post-reap cleanup error.
+    pub(crate) async fn kill_even_if_reaped(&mut self) -> io::Result<ExitStatus> {
+        let was_live = self.leader.id().is_some();
+        self.start_kill_even_if_reaped()?;
+        let status = self.wait().await?;
+        if was_live {
+            self.tree.finish_kill_after_reap()?;
+        }
+        Ok(status)
     }
 
     /// Give the tree up without killing it. The leader and everything it started keep running,

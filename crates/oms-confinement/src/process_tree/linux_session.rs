@@ -91,7 +91,7 @@ fn kill_session_with(
         let pass_start_last_pid = read_last_pid();
 
         let mut found_unsignalled = false;
-        let mut saw_signalled_member = false;
+        let mut saw_dead_or_signalled_member = false;
         let mut dead_pids = HashSet::new();
 
         for entry in fs::read_dir("/proc")? {
@@ -122,13 +122,13 @@ fn kill_session_with(
             }
             if stat.dead {
                 dead_pids.insert(pid);
-                if signalled.contains(&(pid, stat.start_time)) {
-                    saw_signalled_member = true;
-                }
+                // Any dead (zombie) member already explains why the kernel still holds the
+                // session ID, even if it exited before we started signalling.
+                saw_dead_or_signalled_member = true;
                 continue;
             }
             if !signalled.insert((pid, stat.start_time)) {
-                saw_signalled_member = true;
+                saw_dead_or_signalled_member = true;
                 continue;
             }
             signalled_pids.insert(pid);
@@ -197,7 +197,7 @@ fn kill_session_with(
         }
         match session_still_exists(leader_pid) {
             Ok(false) => break,
-            Ok(true) if saw_signalled_member => break,
+            Ok(true) if saw_dead_or_signalled_member => break,
             Ok(true) => {
                 if started.elapsed() >= timeout {
                     return Err(first_error.unwrap_or_else(session_timeout_error));
@@ -698,6 +698,88 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "kill_session on zombie leader took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn unreaped_orphan_zombie_under_subreaper_does_not_block_post_reap_session_kill() {
+        use std::io::{BufRead, BufReader};
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(
+                "exec 3<&0; \
+                 setsid /bin/sh -c 'read _ <&3 >/dev/null & echo \"$$ $!\"'; \
+                 echo reaped; \
+                 exec /bin/sleep 30 </dev/null >/dev/null 3<&-",
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)` is async-signal-safe and accesses
+        // no caller memory.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut subreaper = command.spawn().expect("spawn subreaper helper");
+        let stdin = subreaper.stdin.take().expect("subreaper stdin");
+        let stdout = subreaper.stdout.take().expect("subreaper stdout");
+        let mut reader = BufReader::new(stdout);
+
+        let mut pids_line = String::new();
+        reader.read_line(&mut pids_line).expect("read pids line");
+        let mut parts = pids_line.split_whitespace();
+        let leader_pid: u32 = parts
+            .next()
+            .expect("leader pid")
+            .parse()
+            .expect("parse leader pid");
+        let orphan_pid: u32 = parts
+            .next()
+            .expect("orphan pid")
+            .parse()
+            .expect("parse orphan pid");
+
+        let mut reaped_line = String::new();
+        reader
+            .read_line(&mut reaped_line)
+            .expect("read reaped marker");
+        assert_eq!(reaped_line.trim(), "reaped");
+
+        // Closing the pipe lets the orphan exit while the subreaper is in `/bin/sleep` and never
+        // reaps it, leaving an unreaped zombie holding `leader_pid`'s session open.
+        drop(stdin);
+        let wait_zombie = Instant::now();
+        while !is_pid_dead(orphan_pid) || fs::exists(format!("/proc/{leader_pid}")).unwrap_or(true)
+        {
+            assert!(
+                wait_zombie.elapsed() < Duration::from_secs(2),
+                "orphan {orphan_pid} never became a zombie or leader {leader_pid} was not reaped"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            session_still_exists(leader_pid).expect("probe session held by orphan zombie"),
+            "session {leader_pid} should still exist while orphan zombie {orphan_pid} is unreaped"
+        );
+
+        let started = Instant::now();
+        let result = kill_session(leader_pid, true);
+        let elapsed = started.elapsed();
+
+        subreaper.kill().expect("kill subreaper helper");
+        subreaper.wait().expect("reap subreaper helper");
+
+        result.expect("unreaped orphan zombie must not cause post-reap kill_session to time out");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "post-reap kill_session with unreaped orphan zombie took {elapsed:?}"
         );
     }
 
