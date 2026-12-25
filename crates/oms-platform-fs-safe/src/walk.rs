@@ -658,6 +658,7 @@ fn load_gitignore_rules(
 
     let prefix_opt = (!rel_prefix.is_empty()).then_some(rel_prefix);
     let mut recorded_invalid_utf8 = false;
+    let mut recorded_invalid_rule = false;
     for raw_line in parse_slice.split(|byte| *byte == b'\n') {
         let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         let Ok(line) = std::str::from_utf8(line_bytes) else {
@@ -675,10 +676,13 @@ fn load_gitignore_rules(
             continue;
         }
         let Some(rule) = ExcludeRule::parse(trimmed, prefix_opt) else {
-            problems.record(
-                gitignore_path.clone(),
-                WalkProblemReason::GitignoreInvalidRule,
-            );
+            if !recorded_invalid_rule {
+                problems.record(
+                    gitignore_path.clone(),
+                    WalkProblemReason::GitignoreInvalidRule,
+                );
+                recorded_invalid_rule = true;
+            }
             continue;
         };
         if out_rules.len() >= MAX_STACKED_GITIGNORE_RULES {

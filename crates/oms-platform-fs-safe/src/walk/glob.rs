@@ -7,6 +7,9 @@
 //! Matching executes in strict `O(M * N)` worst-case time and `O(M)` memory without backtracking,
 //! preventing `ReDoS` and exponential wildcard blowups (`CS-37`).
 
+mod prefilter;
+
+use self::prefilter::LiteralFilter;
 use crate::path::MAX_PATH_BYTES;
 
 /// Maximum UTF-8 byte length accepted for a glob pattern.
@@ -22,9 +25,11 @@ const MAX_NFA_STATES: usize = 8192;
 /// confined walk (`CS-37`).
 ///
 /// Plain literals and simple single-wildcard prefix/suffix rules (`bin`, `*.suo`, `~$*`, etc.)
-/// execute via direct string comparisons costing 1 step each rather than NFA simulation, so large
-/// real-world repositories with 200+ `.gitignore` rules complete well within this budget while
-/// pathological multi-wildcard NFA patterns still terminate deterministically.
+/// execute via direct string comparisons costing 1 step each, and NFA rules (`**/ios/**/*.mode1v3`,
+/// `*.[Cc]ache`, etc.) first check extracted top-level literal prefix/infix/suffix constraints in
+/// 1 step before invoking Thompson NFA simulation, so large real-world repositories with 200+
+/// `.gitignore` rules complete well within this budget while pathological multi-wildcard NFA
+/// patterns still terminate deterministically.
 pub const MAX_GLOB_MATCH_STEPS: usize = 50_000_000;
 
 /// Returned when a glob match exhausts the walk's deterministic [`MatchBudget`].
@@ -538,6 +543,7 @@ enum State {
 struct GlobNfa {
     start: usize,
     states: Vec<State>,
+    prefilter: LiteralFilter,
 }
 
 impl GlobNfa {
@@ -554,7 +560,12 @@ impl GlobNfa {
         }
         let accept = push_state(&mut states, State::Match)?;
         patch_jump(&mut states, exit, accept)?;
-        Some(Self { start, states })
+        let prefilter = LiteralFilter::extract(pattern);
+        Some(Self {
+            start,
+            states,
+            prefilter,
+        })
     }
 
     fn is_match(&self, text: &str) -> bool {
@@ -570,6 +581,9 @@ impl GlobNfa {
         scratch: &mut GlobScratch,
         budget: &mut MatchBudget,
     ) -> Result<bool, MatchBudgetExceeded> {
+        if !self.prefilter.may_match(text) {
+            return Ok(false);
+        }
         let num_states = self.states.len();
         let mut generation = scratch.prepare(num_states);
 

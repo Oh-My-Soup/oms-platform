@@ -477,6 +477,65 @@ fn linux_secret_tool_load_or_create_fails_closed_when_entry_exists_in_locked_key
     assert!(!logged.contains("--unlock"));
 }
 
+#[test]
+fn linux_secret_tool_load_key_retries_lookup_when_second_call_finds_key() {
+    let _guard = lock_script_exec();
+    let dir = TempDir::new().unwrap();
+    let first_lookup_marker = dir.path().join("lookup-called-once");
+    let argv_log = dir.path().join("retry-argv.log");
+    let script = dir.path().join("fake-secret-tool-retry");
+    let expected = MasterKeyBytes::from_array([0x5A; 32]);
+    let expected_hex = crate::vault::encode_key_hex(&expected);
+    write_script(
+        &script,
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$1\" in\n\
+               lookup)\n\
+                 if [ -f '{}' ]; then\n\
+                   printf '%s\\n' '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 touch '{}'\n\
+                 exit 1\n\
+                 ;;\n\
+               search)\n\
+                 printf '[/org/freedesktop/secrets/collection/login/9]\\nlabel = OMS Master Key\\nattribute.oms-service = oms.auth\\nattribute.oms-account = default\\n' >&2\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 exit 2\n\
+                 ;;\n\
+             esac\n",
+            argv_log.display(),
+            first_lookup_marker.display(),
+            expected_hex.as_str(),
+            first_lookup_marker.display(),
+        ),
+        0o700,
+    )
+    .unwrap();
+
+    let backend = LinuxSecretToolBackend { executable: script };
+    let loaded = backend.load_key("oms.auth", "default").unwrap();
+    assert_eq!(loaded, Some(expected));
+
+    let calls: Vec<String> = fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            "lookup -- oms-service oms.auth oms-account default",
+            "search -- oms-service oms.auth oms-account default",
+            "lookup -- oms-service oms.auth oms-account default",
+        ]
+    );
+}
+
 fn write_stateful_fake_secret_tool(dir: &Path, data_file: &Path) -> std::io::Result<PathBuf> {
     let script = dir.join("stateful-secret-tool");
     write_script(
