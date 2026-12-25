@@ -710,9 +710,10 @@ mod tests {
             .arg("-c")
             .arg(
                 "exec 3<&0; \
-                 setsid /bin/sh -c 'read _ <&3 >/dev/null & echo \"$$ $!\"'; \
+                 setsid -w /bin/sh -c 'read _ <&3 >/dev/null & echo \"$$ $!\"'; \
+                 exec 3<&-; \
                  echo reaped; \
-                 exec /bin/sleep 30 </dev/null >/dev/null 3<&-",
+                 exec /bin/sleep 30 </dev/null >/dev/null",
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -751,6 +752,19 @@ mod tests {
             .read_line(&mut reaped_line)
             .expect("read reaped marker");
         assert_eq!(reaped_line.trim(), "reaped");
+
+        // Wait until the subreaper has exec'd `/bin/sleep` before releasing the orphan; otherwise
+        // `/bin/sh` can reap the exiting orphan itself before `exec` completes.
+        let subreaper_comm = format!("/proc/{}/comm", subreaper.id());
+        let wait_exec = Instant::now();
+        while fs::read_to_string(&subreaper_comm).map_or(true, |comm| comm.trim() != "sleep") {
+            assert!(
+                wait_exec.elapsed() < Duration::from_secs(2),
+                "subreaper {} never exec'd /bin/sleep",
+                subreaper.id()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
 
         // Closing the pipe lets the orphan exit while the subreaper is in `/bin/sleep` and never
         // reaps it, leaving an unreaped zombie holding `leader_pid`'s session open.
