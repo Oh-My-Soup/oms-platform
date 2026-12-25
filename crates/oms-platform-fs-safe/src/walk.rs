@@ -129,6 +129,9 @@ pub enum WalkProblemReason {
     /// Active stacked `.gitignore` rules reached the rule limit and additional rules were dropped
     /// (`CS-33`).
     GitignoreRuleLimitExceeded,
+    /// A rule line inside a `.gitignore` file could not be parsed as a valid glob pattern and was
+    /// skipped (`CS-33`).
+    GitignoreInvalidRule,
 }
 
 /// Non-fatal problem observed below the start directory during [`walk_confined`] /
@@ -558,7 +561,22 @@ const fn classify_dir_error(error: &FsSafeError) -> WalkProblemReason {
     match error {
         FsSafeError::PermissionDenied { .. } => WalkProblemReason::PermissionDenied,
         FsSafeError::SymlinkBlocked { .. } => WalkProblemReason::SymlinkBlocked,
-        _ => WalkProblemReason::UnreadableDirectory,
+        FsSafeError::InvalidPath { .. }
+        | FsSafeError::AbsolutePathNotAllowed { .. }
+        | FsSafeError::PathTraversal { .. }
+        | FsSafeError::ReservedMetadataPath { .. }
+        | FsSafeError::PathEscape { .. }
+        | FsSafeError::NotARegularFile { .. }
+        | FsSafeError::NotADirectory { .. }
+        | FsSafeError::NotFound { .. }
+        | FsSafeError::AlreadyExists { .. }
+        | FsSafeError::UnsupportedEntryType { .. }
+        | FsSafeError::DuplicateArchivePath { .. }
+        | FsSafeError::CaseCollision { .. }
+        | FsSafeError::PathConflict { .. }
+        | FsSafeError::ArchiveLimitExceeded { .. }
+        | FsSafeError::InvalidArchive { .. }
+        | FsSafeError::Io { .. } => WalkProblemReason::UnreadableDirectory,
     }
 }
 
@@ -657,6 +675,10 @@ fn load_gitignore_rules(
             continue;
         }
         let Some(rule) = ExcludeRule::parse(trimmed, prefix_opt) else {
+            problems.record(
+                gitignore_path.clone(),
+                WalkProblemReason::GitignoreInvalidRule,
+            );
             continue;
         };
         if out_rules.len() >= MAX_STACKED_GITIGNORE_RULES {

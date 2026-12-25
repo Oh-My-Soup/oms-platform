@@ -18,8 +18,14 @@ const MAX_BRACE_DEPTH: usize = 16;
 /// Maximum number of NFA states permitted for a compiled glob pattern.
 const MAX_NFA_STATES: usize = 8192;
 
-/// Deterministic step budget for glob NFA transitions across a single confined walk (`CS-37`).
-pub const MAX_GLOB_MATCH_STEPS: usize = 20_000_000;
+/// Deterministic step budget for glob rule evaluations and NFA transitions across a single
+/// confined walk (`CS-37`).
+///
+/// Plain literals and simple single-wildcard prefix/suffix rules (`bin`, `*.suo`, `~$*`, etc.)
+/// execute via direct string comparisons costing 1 step each rather than NFA simulation, so large
+/// real-world repositories with 200+ `.gitignore` rules complete well within this budget while
+/// pathological multi-wildcard NFA patterns still terminate deterministically.
+pub const MAX_GLOB_MATCH_STEPS: usize = 50_000_000;
 
 /// Returned when a glob match exhausts the walk's deterministic [`MatchBudget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +268,137 @@ impl DescendantScope {
     }
 }
 
+/// Fast-path matcher for common `.gitignore` / exclude rules (`bin`, `*.suo`, `~$*`, etc.) that
+/// executes in 1 budget step via direct string checks, falling back to [`GlobNfa`] only for
+/// character classes, brace alternations, `?`, `**`, or multi-wildcard patterns.
+#[derive(Debug, Clone)]
+enum RuleMatcher {
+    Exact(String),
+    AnyNonSlash,
+    Suffix(String),
+    Prefix(String),
+    PrefixSuffix { prefix: String, suffix: String },
+    Contains(String),
+    Nfa(GlobNfa),
+}
+
+enum FastCompile {
+    Fast(RuleMatcher),
+    NeedsNfa,
+    Invalid,
+}
+
+impl RuleMatcher {
+    fn compile(core_pattern: &str) -> Option<Self> {
+        if core_pattern.len() > MAX_GLOB_PATTERN_BYTES {
+            return None;
+        }
+        match Self::try_compile_fast(core_pattern) {
+            FastCompile::Fast(matcher) => Some(matcher),
+            FastCompile::NeedsNfa => GlobNfa::compile(core_pattern).map(Self::Nfa),
+            FastCompile::Invalid => None,
+        }
+    }
+
+    fn try_compile_fast(pattern: &str) -> FastCompile {
+        let mut chars = pattern.chars().peekable();
+        let mut segments: Vec<String> = vec![String::new()];
+        let mut has_slash = false;
+
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    let Some(escaped) = chars.next() else {
+                        return FastCompile::Invalid;
+                    };
+                    if escaped == '/' {
+                        has_slash = true;
+                    }
+                    if let Some(current) = segments.last_mut() {
+                        current.push(escaped);
+                    }
+                }
+                '*' => {
+                    if chars.peek() == Some(&'*') {
+                        return FastCompile::NeedsNfa;
+                    }
+                    segments.push(String::new());
+                }
+                '?' | '[' | '{' => return FastCompile::NeedsNfa,
+                '}' => return FastCompile::Invalid,
+                '/' => {
+                    has_slash = true;
+                    if let Some(current) = segments.last_mut() {
+                        current.push('/');
+                    }
+                }
+                literal => {
+                    if let Some(current) = segments.last_mut() {
+                        current.push(literal);
+                    }
+                }
+            }
+        }
+
+        let star_count = segments.len().saturating_sub(1);
+        if star_count == 0 {
+            return segments
+                .into_iter()
+                .next()
+                .map_or(FastCompile::Invalid, |lit| {
+                    FastCompile::Fast(Self::Exact(lit))
+                });
+        }
+        // Single `*` never crosses `/`, so multi-segment wildcard patterns fall back to NFA.
+        if has_slash {
+            return FastCompile::NeedsNfa;
+        }
+
+        match segments.as_slice() {
+            [prefix, suffix] => FastCompile::Fast(match (prefix.is_empty(), suffix.is_empty()) {
+                (true, true) => Self::AnyNonSlash,
+                (true, false) => Self::Suffix(suffix.clone()),
+                (false, true) => Self::Prefix(prefix.clone()),
+                (false, false) => Self::PrefixSuffix {
+                    prefix: prefix.clone(),
+                    suffix: suffix.clone(),
+                },
+            }),
+            [before, middle, after]
+                if before.is_empty() && !middle.is_empty() && after.is_empty() =>
+            {
+                FastCompile::Fast(Self::Contains(middle.clone()))
+            }
+            _ => FastCompile::NeedsNfa,
+        }
+    }
+
+    fn is_match_with_budget(
+        &self,
+        target: &str,
+        target_is_single_segment: bool,
+        scratch: &mut GlobScratch,
+        budget: &mut MatchBudget,
+    ) -> Result<bool, MatchBudgetExceeded> {
+        match self {
+            Self::Exact(literal) => Ok(target == literal),
+            Self::AnyNonSlash => Ok(target_is_single_segment || !target.contains('/')),
+            Self::Suffix(suffix) => Ok((target_is_single_segment || !target.contains('/'))
+                && target.ends_with(suffix.as_str())),
+            Self::Prefix(prefix) => Ok((target_is_single_segment || !target.contains('/'))
+                && target.starts_with(prefix.as_str())),
+            Self::PrefixSuffix { prefix, suffix } => Ok((target_is_single_segment
+                || !target.contains('/'))
+                && target.len() >= prefix.len().saturating_add(suffix.len())
+                && target.starts_with(prefix.as_str())
+                && target.ends_with(suffix.as_str())),
+            Self::Contains(needle) => Ok((target_is_single_segment || !target.contains('/'))
+                && target.contains(needle.as_str())),
+            Self::Nfa(nfa) => nfa.is_match_with_budget(target, scratch, budget),
+        }
+    }
+}
+
 /// Compiled rule for exclude lists and `.gitignore` matching.
 #[derive(Debug, Clone)]
 pub(crate) struct ExcludeRule {
@@ -272,7 +409,7 @@ pub(crate) struct ExcludeRule {
     /// so directory names containing `[id]`, `{a}`, `*`, or `?` cannot inject glob metacharacters).
     base_prefix: Option<String>,
     negated_descendant_scope: Option<DescendantScope>,
-    nfa: GlobNfa,
+    matcher: RuleMatcher,
 }
 
 impl ExcludeRule {
@@ -306,7 +443,7 @@ impl ExcludeRule {
             .filter(|prefix| !prefix.is_empty())
             .map(str::to_owned);
 
-        let nfa = GlobNfa::compile(core_pattern)?;
+        let matcher = RuleMatcher::compile(core_pattern)?;
         let negated_descendant_scope =
             if negated && !match_basename_only && normalized_prefix.is_none() {
                 DescendantScope::parse(core_pattern)
@@ -320,7 +457,7 @@ impl ExcludeRule {
             match_basename_only,
             base_prefix: normalized_prefix,
             negated_descendant_scope,
-            nfa,
+            matcher,
         })
     }
 
@@ -332,7 +469,7 @@ impl ExcludeRule {
     }
 
     /// Returns `true` if this rule's positive pattern matches `(rel_path, basename, is_dir)`,
-    /// reusing `scratch` buffers and debiting NFA transitions against `budget`.
+    /// reusing `scratch` buffers and debiting steps against `budget`.
     pub(crate) fn matches_with_budget(
         &self,
         rel_path: &str,
@@ -361,9 +498,11 @@ impl ExcludeRule {
             None => rel_path,
         };
         if self.match_basename_only {
-            self.nfa.is_match_with_budget(basename, scratch, budget)
+            self.matcher
+                .is_match_with_budget(basename, true, scratch, budget)
         } else {
-            self.nfa.is_match_with_budget(scoped_path, scratch, budget)
+            self.matcher
+                .is_match_with_budget(scoped_path, false, scratch, budget)
         }
     }
 }
@@ -457,18 +596,22 @@ impl GlobNfa {
                 };
                 budget.consume(1)?;
                 let target = match self.states.get(state_id) {
-                    Some(State::Char { expected, next }) if *expected == ch => Some(*next),
-                    Some(State::AnyNonSlash { next }) if ch != '/' => Some(*next),
+                    Some(State::Char { expected, next }) => (*expected == ch).then_some(*next),
+                    Some(State::AnyNonSlash { next }) => (ch != '/').then_some(*next),
                     Some(State::AnyChar { next }) => Some(*next),
                     Some(State::Class {
                         negated,
                         ranges,
                         next,
-                    }) if ch != '/' => {
-                        budget.consume(ranges.len().saturating_sub(1))?;
-                        class_matches(*negated, ranges, ch).then_some(*next)
+                    }) => {
+                        if ch == '/' {
+                            None
+                        } else {
+                            budget.consume(ranges.len().saturating_sub(1))?;
+                            class_matches(*negated, ranges, ch).then_some(*next)
+                        }
                     }
-                    _ => None,
+                    Some(State::Split { .. } | State::Jump { .. } | State::Match) | None => None,
                 };
                 if let Some(target_id) = target {
                     add_epsilon_closure(

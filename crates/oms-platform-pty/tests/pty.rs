@@ -332,11 +332,8 @@ fn pty_spawns_cmd_on_windows_conpty_and_reads_output_to_eof() {
 #[cfg(windows)]
 #[test]
 fn pty_cloned_reader_observes_eof_after_master_drop_without_deadlock() {
-    const STATUS_CONTROL_C_EXIT: i32 = -1_073_741_510;
-
-    // 1. Split reader + writer pattern: keeping a cloned writer open keeps the ConPTY input pipe
-    //    alive across `drop(master)` so the child runs to clean exit `0` while the cloned reader
-    //    observes the full output and clean EOF without deadlocking.
+    // 1. Split reader + writer pattern: keeping a cloned writer open across `drop(master)` runs
+    //    the child cleanly to exit `0` while the cloned reader observes full output and clean EOF.
     let pair = open_pty(PtySize::default()).unwrap();
     let (master, slave) = pair.into_parts();
     let mut reader = master.try_clone_reader().unwrap();
@@ -360,10 +357,10 @@ fn pty_cloned_reader_observes_eof_after_master_drop_without_deadlock() {
         "expected cloned reader output before EOF, got {text:?}"
     );
 
-    // 2. Reader-only master drop: dropping `master` without a cloned writer closes the ConPTY
-    //    input pipe (which causes `conhost.exe` to deliver `CTRL_CLOSE_EVENT` / exit code
-    //    `0xC000013A` = `-1073741510` if the child is still running). Neither `drop(master)` nor
-    //    `reader.read_to_end` may deadlock while `reader` still holds the output pipe open.
+    // 2. Reader-only master drop: `PtyReader` shares the input pipe handle with `PtyMaster`, so
+    //    dropping `master` without a separate writer matches Unix PTY semantics — the child runs
+    //    to exit `0` (no premature `CTRL_CLOSE_EVENT`) and `reader` observes full output and EOF
+    //    without deadlocking.
     let pair2 = open_pty(PtySize::default()).unwrap();
     let (master2, slave2) = pair2.into_parts();
     let mut reader2 = master2.try_clone_reader().unwrap();
@@ -378,9 +375,11 @@ fn pty_cloned_reader_observes_eof_after_master_drop_without_deadlock() {
     reader2.read_to_end(&mut output2).unwrap();
 
     let status2 = child2.wait().unwrap();
+    assert!(status2.success(), "unexpected status: {status2:?}");
+    let text2 = String::from_utf8_lossy(&output2);
     assert!(
-        status2.success() || status2.code() == Some(STATUS_CONTROL_C_EXIT),
-        "expected clean exit or STATUS_CONTROL_C_EXIT after master input close, got {status2:?}"
+        text2.contains("oms-conpty-drop-ok"),
+        "expected cloned reader output before EOF, got {text2:?}"
     );
 }
 

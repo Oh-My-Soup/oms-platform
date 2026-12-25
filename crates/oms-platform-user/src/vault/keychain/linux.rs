@@ -18,6 +18,11 @@ use crate::vault::{
     MasterKeyBytes, VaultError, decode_key_hex, encode_key_hex, validate_identifier,
 };
 
+enum LookupOutcome {
+    Found(MasterKeyBytes),
+    EmptyExitOne,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct LinuxSecretToolBackend {
     pub(super) executable: PathBuf,
@@ -117,6 +122,13 @@ impl LinuxSecretToolBackend {
         validate_identifier("service", service)?;
         validate_identifier("account", account)?;
 
+        match self.lookup_once(service, account)? {
+            LookupOutcome::Found(key) => Ok(Some(key)),
+            LookupOutcome::EmptyExitOne => self.verify_absent_or_retry_lookup(service, account),
+        }
+    }
+
+    fn lookup_once(&self, service: &str, account: &str) -> Result<LookupOutcome, VaultError> {
         let mut output = Command::new(&self.executable)
             .args([
                 "lookup",
@@ -141,7 +153,7 @@ impl LinuxSecretToolBackend {
                 .and_then(decode_key_hex);
             output.stdout.zeroize();
             output.stderr.zeroize();
-            return decoded.map(Some);
+            return decoded.map(LookupOutcome::Found);
         }
 
         let has_stdout = has_non_whitespace(&output.stdout);
@@ -149,10 +161,9 @@ impl LinuxSecretToolBackend {
         output.stdout.zeroize();
         output.stderr.zeroize();
         // `secret-tool lookup` exits with code 1 and empty output both when the entry does not
-        // exist and when it exists in a locked keyring whose unlock prompt was dismissed. Confirm
-        // absence via `secret-tool search` (without `--unlock`) before returning `Ok(None)`.
+        // exist and when it exists in a locked keyring whose unlock prompt was dismissed.
         if output.status.code() == Some(1) && !has_stdout && !has_stderr {
-            return self.verify_absent_via_search(service, account);
+            return Ok(LookupOutcome::EmptyExitOne);
         }
         Err(VaultError::KeychainBackend {
             backend: "secret-tool",
@@ -160,7 +171,7 @@ impl LinuxSecretToolBackend {
         })
     }
 
-    fn verify_absent_via_search(
+    fn verify_absent_or_retry_lookup(
         &self,
         service: &str,
         account: &str,
@@ -187,7 +198,18 @@ impl LinuxSecretToolBackend {
         );
         search_output.stdout.zeroize();
         search_output.stderr.zeroize();
-        decision.map(|()| None)
+        match decision {
+            Ok(()) => Ok(None),
+            Err(search_err) => {
+                // Another process may have stored the key between our initial `lookup` and
+                // `search`. Retry `lookup` once before reporting a locked keyring so concurrent
+                // first-time starts return the newly created key instead of failing spuriously.
+                if let LookupOutcome::Found(key) = self.lookup_once(service, account)? {
+                    return Ok(Some(key));
+                }
+                Err(search_err)
+            }
+        }
     }
 
     pub(super) fn store_key(

@@ -888,7 +888,7 @@ fn walk_confined_terminates_deterministically_when_glob_match_step_budget_is_exh
     fs::write(ws.path().join(".gitignore"), &gitignore).unwrap();
 
     let prefix = "a".repeat(160);
-    for index in 0..60_usize {
+    for index in 0..160_usize {
         fs::write(ws.path().join(format!("{prefix}_{index:03}.txt")), b"x").unwrap();
     }
 
@@ -902,4 +902,258 @@ fn walk_confined_terminates_deterministically_when_glob_match_step_budget_is_exh
         first, second,
         "step-budget termination must be deterministic across runs"
     );
+}
+
+#[test]
+fn walk_confined_records_invalid_gitignore_rule_problem_for_unparseable_rule() {
+    let ws = TempWorkspace::new("gitignore-invalid-rule");
+    fs::write(ws.path().join(".gitignore"), "foo{\n*.tmp\n").unwrap();
+    fs::write(ws.path().join("keep.txt"), b"ok").unwrap();
+    fs::write(ws.path().join("drop.tmp"), b"no").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let report = walk_confined(&root, &WalkConfig::default()).unwrap();
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert!(paths.contains(&"keep.txt"));
+    assert!(!paths.contains(&"drop.tmp"));
+    assert!(report.problems.contains(&WalkProblem {
+        rel_path: ".gitignore".to_owned(),
+        reason: WalkProblemReason::GitignoreInvalidRule,
+    }));
+}
+
+#[test]
+fn walk_confined_completes_large_repo_with_234_rule_visual_studio_gitignore() {
+    // Representative 234-rule GitHub VisualStudio.gitignore covering plain names, suffix globs,
+    // prefix globs, prefix+suffix globs, character classes, and directory rules.
+    const BASE_VS_RULES: &[&str] = &[
+        "*.rsuser",
+        "*.suo",
+        "*.user",
+        "*.userosscache",
+        "*.sln.docstates",
+        "*.userprefs",
+        "mono_crash.*",
+        "[Dd]ebug/",
+        "[Dd]ebugPublic/",
+        "[Rr]elease/",
+        "[Rr]eleases/",
+        "x64/",
+        "x86/",
+        "[Ww][Ii][Nn]32/",
+        "[Aa][Rr][Mm]/",
+        "[Aa][Rr][Mm]64/",
+        "bld/",
+        "[Bb]in/",
+        "[Oo]bj/",
+        "[Ll]og/",
+        "[Ll]ogs/",
+        ".vs/",
+        "Generated Files/",
+        "[Tt]est[Rr]esult*/",
+        "[Bb]uild[Ll]og.*",
+        "*.VisualState.xml",
+        "TestResult.xml",
+        "nunit-*.xml",
+        "BenchmarkDotNet.Artifacts/",
+        "project.lock.json",
+        "project.fragment.lock.json",
+        "artifacts/",
+        "*_i.c",
+        "*_p.c",
+        "*_h.h",
+        "*.ilk",
+        "*.meta",
+        "*.obj",
+        "*.iobj",
+        "*.pch",
+        "*.pdb",
+        "*.ipdb",
+        "*.pgc",
+        "*.pgd",
+        "*.rsp",
+        "*.sbr",
+        "*.tlb",
+        "*.tli",
+        "*.tlh",
+        "*.tmp",
+        "*.tmp_proj",
+        "*_wpftmp.csproj",
+        "*.log",
+        "*.tlog",
+        "*.vspscc",
+        "*.vssscc",
+        ".builds",
+        "*.pidb",
+        "*.svclog",
+        "*.scc",
+        "_Chutzpah*",
+        "ipch/",
+        "*.aps",
+        "*.ncb",
+        "*.opendb",
+        "*.opensdf",
+        "*.sdf",
+        "*.cachefile",
+        "*.VC.db",
+        "*.VC.VC.opendb",
+        "*.psess",
+        "*.vsp",
+        "*.vspx",
+        "*.sap",
+        "*.e2e",
+        "$tf/",
+        "*.gpState",
+        "_ReSharper*/",
+        "*.[Rr]e[Ss]harper",
+        "*.DotSettings.user",
+        "_TeamCity*",
+        "*.dotCover",
+        ".axoCover/*",
+        "!.axoCover/settings.json",
+        "*.coverage",
+        "*.coveragexml",
+        "_NCrunch_*",
+        ".*crunch*.local.xml",
+        "nCrunchTemp_*",
+        "*.mm.*",
+        "AutoTest.Net/",
+        ".sass-cache/",
+        "[Ee]xpress/",
+        "DocProject/buildhelp/",
+        "DocProject/Help/*.HxT",
+        "DocProject/Help/*.HxC",
+        "DocProject/Help/*.hhc",
+        "DocProject/Help/*.hhk",
+        "DocProject/Help/*.hhp",
+        "DocProject/Help/Html2",
+        "DocProject/Help/html",
+        "publish/",
+        "*.[Pp]ublish.xml",
+        "*.azurePubxml",
+        "*.pubxml",
+        "*.publishproj",
+        "PublishScripts/",
+        "*.nupkg",
+        "*.snupkg",
+        "**/[Pp]ackages/*",
+        "!**/[Pp]ackages/build/",
+        "*.nuget.props",
+        "*.nuget.targets",
+        "csx/",
+        "*.build.csdef",
+        "ecf/",
+        "rcf/",
+        "AppPackages/",
+        "BundleArtifacts/",
+        "Package.StoreAssociation.xml",
+        "_pkginfo.txt",
+        "*.appx",
+        "*.appxbundle",
+        "*.appxupload",
+        "*.[Cc]ache",
+        "!?*.[Cc]ache/",
+        "ClientBin/",
+        "~$*",
+        "*~",
+        "*.dbmdl",
+        "*.dbproj.schemaview",
+        "*.jfm",
+        "*.pfx",
+        "*.publishsettings",
+        "orleans.codegen.cs",
+        "Generated_Code/",
+        "_UpgradeReport_Files/",
+        "Backup*/",
+        "UpgradeLog*.XML",
+        "UpgradeLog*.htm",
+        "ServiceFabricBackup/",
+        "*.rptproj.bak",
+        "*.mdf",
+        "*.ldf",
+        "*.ndf",
+        "*.rdl.data",
+        "*.bim.layout",
+        "*.bim_*.settings",
+        "*.rptproj.rsuser",
+        "*- [Bb]ackup.rdl",
+        "*- [Bb]ackup ([0-9]).rdl",
+        "FakesAssemblies/",
+        "*.GhostDoc.xml",
+        ".ntvs_analysis.dat",
+        "node_modules/",
+        "*.plg",
+        "*.opt",
+        "*.vbw",
+        "**/*.HTMLClient/GeneratedArtifacts",
+        "**/*.DesktopClient/GeneratedArtifacts",
+        "**/ModelManifest.xml",
+        "_Pvt_Extensions",
+        "paket-files/",
+        ".fake/",
+        ".cr/personal",
+        "__pycache__/",
+        "*.pyc",
+        "*.pyo",
+        "*.pyd",
+        ".Python",
+        "*.code-workspace",
+        ".ionide/",
+        "*.bak",
+        "*.orig",
+        "*.rej",
+        "*.swp",
+        "*.swo",
+    ];
+
+    let mut rules: Vec<String> = BASE_VS_RULES
+        .iter()
+        .map(|rule| (*rule).to_owned())
+        .collect();
+    let mut extra = 0_usize;
+    while rules.len() < 234 {
+        rules.push(format!("*.vs_ext_{extra:03}"));
+        extra += 1;
+    }
+    assert_eq!(rules.len(), 234);
+
+    let ws = TempWorkspace::new("visual-studio-gitignore");
+    fs::write(ws.path().join(".gitignore"), rules.join("\n")).unwrap();
+
+    // Populate ~4,000 source & test files plus ignored build outputs.
+    for dir_name in ["src", "lib", "docs", "test"] {
+        for sub in 0..10_usize {
+            let sub_dir = ws.path().join(dir_name).join(format!("mod_{sub:02}"));
+            fs::create_dir_all(&sub_dir).unwrap();
+            for file_idx in 0..100_usize {
+                fs::write(sub_dir.join(format!("item_{file_idx:03}.cs")), b"// ok").unwrap();
+            }
+        }
+    }
+    fs::create_dir_all(ws.path().join("src/bin")).unwrap();
+    fs::write(ws.path().join("src/bin/app.dll"), b"bin").unwrap();
+    fs::write(ws.path().join("solution.suo"), b"ignored").unwrap();
+
+    let root = SafeDir::open(ws.path()).unwrap();
+    let report = walk_confined(&root, &WalkConfig::default()).unwrap();
+
+    assert!(
+        !report.truncated,
+        "234-rule VisualStudio.gitignore walk over 4,000 files must complete without truncation: {:?}",
+        report.limit_reason
+    );
+    assert_eq!(report.limit_reason, None);
+    let paths: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert!(paths.contains(&"test/mod_09/item_099.cs"));
+    assert!(paths.contains(&"src/mod_00/item_000.cs"));
+    assert!(!paths.contains(&"solution.suo"));
+    assert!(!paths.contains(&"src/bin/app.dll"));
 }

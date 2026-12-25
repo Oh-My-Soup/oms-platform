@@ -159,35 +159,40 @@ impl ConPtyHandle {
     /// Hands pseudoconsole lifetime to the spawned child so [`crate::PtyMaster`] and
     /// [`crate::PtyReader`] observe clean EOF once the child exits.
     ///
-    /// - On Windows 11 24H2+, invokes `ReleasePseudoConsole` immediately after `CreateProcessW`.
-    /// - On older Windows releases, spawns a helper thread waiting on `child_handle` (and
-    ///   cancellable on drop) that calls `ClosePseudoConsole` asynchronously once the child exits
-    ///   so active readers drain pending output and observe EOF without deadlocking.
-    fn release_or_watch_child(self: &Arc<Self>, child_handle: &OwnedHandle) {
-        if let Some(release_fn) = resolve_release_pseudo_console() {
+    /// - On Windows 11 24H2+ (when `release_fn` is `Some`), invokes `ReleasePseudoConsole`
+    ///   immediately after `CreateProcessW`.
+    /// - On older Windows releases (or when `release_fn` is `None` / fails), spawns a helper
+    ///   thread waiting on `child_handle` (and cancellable on drop) that calls
+    ///   `ClosePseudoConsole` asynchronously once the child exits so active readers drain pending
+    ///   output and observe EOF without deadlocking. Returns an error (`CS-33`) if the fallback
+    ///   watcher cannot be initialized.
+    fn release_or_watch_child(
+        self: &Arc<Self>,
+        child_handle: &OwnedHandle,
+        release_fn: Option<ReleasePseudoConsoleFn>,
+    ) -> Result<(), PtyError> {
+        if let Some(release_fn) = release_fn {
             let guard = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(hpc) = *guard {
                 if self.released.load(Ordering::Acquire) {
-                    return;
+                    return Ok(());
                 }
                 // SAFETY: `hpc` is a live `HPCON` guarded against concurrent closure and
                 // `release_fn` was resolved from `kernel32.dll!ReleasePseudoConsole`.
                 let hr = unsafe { release_fn(hpc) };
                 if hr >= 0 {
                     self.released.store(true, Ordering::Release);
-                    return;
+                    return Ok(());
                 }
             } else {
-                return;
+                return Ok(());
             }
         }
 
-        let Ok(dup_child) = duplicate_process_handle(child_handle) else {
-            return;
-        };
-        let Ok(cancel_event) = create_manual_reset_event() else {
-            return;
-        };
+        let dup_child = duplicate_process_handle(child_handle)
+            .map_err(|source| io_err("DuplicateHandle for ConPTY EOF watcher", source))?;
+        let cancel_event = create_manual_reset_event()
+            .map_err(|source| io_err("CreateEventW for ConPTY EOF watcher", source))?;
         let cancel_event = Arc::new(cancel_event);
         {
             let mut events = self
@@ -198,13 +203,13 @@ impl ConPtyHandle {
         }
 
         let weak_console = Arc::downgrade(self);
-        drop(
-            thread::Builder::new()
-                .name("oms-conpty-eof".to_owned())
-                .spawn(move || {
-                    watch_child_exit_and_close(&weak_console, &dup_child, &cancel_event);
-                }),
-        );
+        thread::Builder::new()
+            .name("oms-conpty-eof".to_owned())
+            .spawn(move || {
+                watch_child_exit_and_close(&weak_console, &dup_child, &cancel_event);
+            })
+            .map_err(|source| io_err("spawn ConPTY EOF watcher thread", source))?;
+        Ok(())
     }
 
     fn take_handle(&self) -> Option<HPCON> {
@@ -308,24 +313,27 @@ fn create_manual_reset_event() -> io::Result<OwnedHandle> {
 pub(crate) struct Master {
     // Field drop order is critical (Rust drops fields strictly in declaration order):
     // `output` and `input` MUST be closed before `console` drops. Both `Master` and `Reader`
-    // hold `Arc<ConPtyHandle>` after their `output: File`, so dropping `Master` while a cloned
-    // `Reader` is still open never closes `HPCON` prematurely or deadlocks.
+    // share `Arc<File>` for `input` and `Arc<ConPtyHandle>` for `console`, so dropping `Master`
+    // while a cloned `Reader` is still open neither closes the ConPTY input pipe prematurely
+    // (avoiding `CTRL_CLOSE_EVENT` / `0xC000013A`, matching Unix PTY semantics) nor closes
+    // `HPCON` prematurely or deadlocks.
     output: File,
-    input: File,
+    input: Arc<File>,
     console: Arc<ConPtyHandle>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Reader {
-    // `output` MUST be declared before `_console` so the output pipe read end closes before
+    // `output` and `_input` MUST be declared before `_console` so the pipe handles close before
     // the final `Arc<ConPtyHandle>` drops.
     output: File,
+    _input: Arc<File>,
     _console: Arc<ConPtyHandle>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Writer {
-    input: File,
+    input: Arc<File>,
 }
 
 #[derive(Debug)]
@@ -353,7 +361,7 @@ pub(crate) fn open_pty(size: PtySize) -> Result<(Master, Slave), PtyError> {
 
     let master = Master {
         output: File::from(host_output_read),
-        input: File::from(host_input_write),
+        input: Arc::new(File::from(host_input_write)),
         console: Arc::clone(&console),
     };
     let slave = Slave { console };
@@ -393,16 +401,20 @@ impl Master {
             .try_clone()
             .map(|output| Reader {
                 output,
+                _input: Arc::clone(&self.input),
                 _console: Arc::clone(&self.console),
             })
             .map_err(|source| io_err("clone ConPTY reader", source))
     }
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches fallible Unix descriptor duplication"
+    )]
     pub(crate) fn try_clone_writer(&self) -> Result<Writer, PtyError> {
-        self.input
-            .try_clone()
-            .map(|input| Writer { input })
-            .map_err(|source| io_err("clone ConPTY writer", source))
+        Ok(Writer {
+            input: Arc::clone(&self.input),
+        })
     }
 
     pub(crate) fn read_bytes(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -410,11 +422,11 @@ impl Master {
     }
 
     pub(crate) fn write_bytes(&self, buf: &[u8]) -> io::Result<usize> {
-        (&self.input).write(buf)
+        (&*self.input).write(buf)
     }
 
     pub(crate) fn flush_bytes(&self) -> io::Result<()> {
-        (&self.input).flush()
+        (&*self.input).flush()
     }
 }
 
@@ -426,11 +438,11 @@ impl Reader {
 
 impl Writer {
     pub(crate) fn write_bytes(&self, buf: &[u8]) -> io::Result<usize> {
-        (&self.input).write(buf)
+        (&*self.input).write(buf)
     }
 
     pub(crate) fn flush_bytes(&self) -> io::Result<()> {
-        (&self.input).flush()
+        (&*self.input).flush()
     }
 }
 
@@ -466,6 +478,14 @@ impl Slave {
     }
 
     pub(crate) fn spawn(self, command: &PtyCommand) -> Result<ChildProcess, PtyError> {
+        self.spawn_with_release_fn(command, resolve_release_pseudo_console())
+    }
+
+    fn spawn_with_release_fn(
+        self,
+        command: &PtyCommand,
+        release_fn: Option<ReleasePseudoConsoleFn>,
+    ) -> Result<ChildProcess, PtyError> {
         let app_name = validate_windows_program(command.get_program())?;
         let mut cmd_line = build_windows_command_line(command)?;
         let env_block = build_windows_environment_block(command)?;
@@ -521,7 +541,12 @@ impl Slave {
             )
         };
 
-        self.console.release_or_watch_child(&handle);
+        if let Err(err) = self.console.release_or_watch_child(&handle, release_fn) {
+            // SAFETY: `handle` is a live process handle owned by this function; terminate the
+            // child so failing EOF-watcher initialization never leaks an unmonitored process.
+            unsafe { TerminateProcess(handle.as_raw_handle(), 1) };
+            return Err(err);
+        }
 
         Ok(ChildProcess {
             handle,
@@ -745,4 +770,53 @@ fn to_wide_nul(text: &OsStr) -> Result<Vec<u16>, PtyError> {
 
 const fn io_err(context: &'static str, source: io::Error) -> PtyError {
     PtyError::Io { context, source }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn pre_24h2_fallback_watcher_delivers_output_and_eof_without_release_pseudo_console()
+    -> Result<(), PtyError> {
+        let system_root = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let cmd_exe = system_root.join("System32").join("cmd.exe");
+        let (master, slave) = open_pty(PtySize::default())?;
+        let reader = master.try_clone_reader()?;
+
+        let mut command = PtyCommand::new(cmd_exe);
+        command.args(["/C", "echo oms-conpty-pre24h2-ok"]);
+
+        // Force `release_fn = None` so Windows 11 24H2 CI runners execute the pre-24H2
+        // `watch_child_exit_and_close` helper thread end-to-end (`GV-10`).
+        let child = slave.spawn_with_release_fn(&command, None)?;
+        drop(master);
+
+        let mut output = Vec::new();
+        let mut buf = [0_u8; 256];
+        loop {
+            match reader.read_bytes(&mut buf) {
+                Ok(0) => break,
+                Ok(read_len) => {
+                    if let Some(chunk) = buf.get(..read_len) {
+                        output.extend_from_slice(chunk);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::BrokenPipe => break,
+                Err(err) => return Err(io_err("read pre-24H2 ConPTY test output", err)),
+            }
+        }
+
+        let status = child.wait()?;
+        assert!(status.success(), "unexpected status: {status:?}");
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            text.contains("oms-conpty-pre24h2-ok"),
+            "expected pre-24H2 watcher output before EOF, got {text:?}"
+        );
+        Ok(())
+    }
 }
