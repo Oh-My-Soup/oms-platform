@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Maximum time to wait for session members to exit after stopping and killing them.
+/// Maximum time to spend chasing newly appearing unsignalled session members.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum open `/proc/<pid>` directory descriptors held in a single pass.
 const MAX_OPEN_MEMBERS: usize = 256;
@@ -22,12 +22,14 @@ const MAX_OPEN_MEMBERS: usize = 256;
 const MAX_TRACKED_GROUPS: usize = 1024;
 
 /// The fields of `/proc/<pid>/stat` that identify whether a process still has live threads, along
-/// with its group and session.
+/// with its group, session and start time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ProcessStat {
     pub(super) dead: bool,
     pgrp: u32,
     session: u32,
+    /// Start time in clock ticks. Together with the pid it names one process.
+    start_time: u64,
 }
 
 /// Send `SIGKILL` to every process in the session led by `leader_pid`.
@@ -37,13 +39,15 @@ pub(super) struct ProcessStat {
 /// was given to another session, and nothing is killed.
 ///
 /// Discovered process groups and individual processes are first frozen with `SIGSTOP` before
-/// `SIGKILL` is delivered, so forking members cannot outrun `/proc` enumeration.
+/// `SIGKILL` is delivered, so forking members cannot outrun `/proc` enumeration. A process that
+/// already received `SIGKILL` cannot fork anymore, even if stuck in uninterruptible I/O, so the
+/// loop stops as soon as a pass finds no unsignalled live member.
 ///
 /// # Errors
 ///
-/// Returns an I/O error if `/proc` cannot be read, or if session members still survive after
-/// [`SEARCH_TIMEOUT`] (reporting the first signal error if any occurred, otherwise
-/// [`io::ErrorKind::TimedOut`]).
+/// Returns an I/O error if `/proc` cannot be read, if signalling a member failed, or if newly
+/// appearing unsignalled members keep the search running past [`SEARCH_TIMEOUT`] (reporting the
+/// first signal error if any occurred, otherwise [`io::ErrorKind::TimedOut`]).
 pub(super) fn kill_session(leader_pid: u32, leader_reaped: bool) -> io::Result<()> {
     kill_session_with(
         leader_pid,
@@ -64,28 +68,28 @@ fn kill_session_with(
     // SAFETY: `getpgrp` takes no arguments and accesses no caller memory.
     let own_pgrp = u32::try_from(unsafe { libc::getpgrp() }).unwrap_or(0);
     let started = Instant::now();
+    let mut signalled = HashSet::new();
     let mut groups = HashSet::new();
     let mut members = Vec::new();
+    let mut first_error = None;
 
+    // A process that already received `SIGKILL` cannot fork anymore, even if it stays stuck in
+    // uninterruptible I/O. Stop as soon as a pass finds no unsignalled live member.
     loop {
         if leader_reaped && fs::exists(format!("/proc/{leader_pid}"))? {
-            return Ok(());
+            break;
         }
 
         groups.clear();
         members.clear();
-        let mut found_live = false;
-        let mut first_error = None;
+        let mut found_unsignalled = false;
 
         for entry in fs::read_dir("/proc")? {
             let entry = entry?;
             let name = entry.file_name();
-            if name
-                .to_str()
-                .is_none_or(|digits| digits.parse::<u32>().is_err())
-            {
+            let Some(pid) = name.to_str().and_then(|digits| digits.parse::<u32>().ok()) else {
                 continue;
-            }
+            };
             // The open directory names this process even if its pid is reused later.
             let Ok(process) = File::open(entry.path()) else {
                 continue;
@@ -93,10 +97,11 @@ fn kill_session_with(
             let Some(stat) = read_stat(process.as_raw_fd()) else {
                 continue;
             };
-            if stat.session != leader_pid || stat.dead {
+            if stat.session != leader_pid || stat.dead || !signalled.insert((pid, stat.start_time))
+            {
                 continue;
             }
-            found_live = true;
+            found_unsignalled = true;
 
             // Freeze the process and its whole process group before killing so members cannot
             // fork faster than `/proc` is scanned.
@@ -118,8 +123,8 @@ fn kill_session_with(
             }
         }
 
-        if !found_live {
-            return Ok(());
+        if !found_unsignalled {
+            break;
         }
 
         for &pgrp in &groups {
@@ -143,6 +148,8 @@ fn kill_session_with(
         }
         thread::yield_now();
     }
+
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Read the stat of the process whose `/proc` directory is open as `process`. Returns `None` if the
@@ -166,10 +173,13 @@ pub(super) fn parse_stat(stat: &[u8]) -> Option<ProcessStat> {
     let session = fields.next()?.parse().ok()?;
     // Field 20 (`num_threads`): fields 3..=6 were consumed above, so skip fields 7..=19.
     let num_threads: u32 = fields.nth(13)?.parse().ok()?;
+    // Field 22 (`starttime`): skip field 21 (`itrealvalue`).
+    let start_time: u64 = fields.nth(1)?.parse().ok()?;
     Some(ProcessStat {
         dead: matches!(state, "Z" | "X" | "x") && num_threads <= 1,
         pgrp,
         session,
+        start_time,
     })
 }
 
@@ -253,6 +263,7 @@ mod tests {
                 dead: false,
                 pgrp: 20,
                 session: 30,
+                start_time: 98765,
             })
         );
         assert_eq!(
@@ -261,6 +272,7 @@ mod tests {
                 dead: true,
                 pgrp: 20,
                 session: 30,
+                start_time: 98765,
             })
         );
         assert_eq!(
@@ -269,6 +281,7 @@ mod tests {
                 dead: true,
                 pgrp: 20,
                 session: 30,
+                start_time: 98765,
             })
         );
         // Main thread exited with live worker thread(s): state is `Z` but `num_threads > 1`.
@@ -278,6 +291,7 @@ mod tests {
                 dead: false,
                 pgrp: 20,
                 session: 30,
+                start_time: 98765,
             })
         );
         assert_eq!(
@@ -286,6 +300,7 @@ mod tests {
                 dead: true,
                 pgrp: 20,
                 session: 30,
+                start_time: 98765,
             })
         );
         assert_eq!(
@@ -294,6 +309,7 @@ mod tests {
                 dead: true,
                 pgrp: 20,
                 session: 30,
+                start_time: 98765,
             })
         );
         assert_eq!(
@@ -302,7 +318,12 @@ mod tests {
                 dead: false,
                 pgrp: 20,
                 session: 30,
+                start_time: 98765,
             })
+        );
+        assert_eq!(
+            parse_stat(b"77 (missing-start) S 10 20 30 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 1 0\n"),
+            None
         );
         assert_eq!(parse_stat(b"77 (zombie) Z 10 20 30 0\n"), None);
         assert_eq!(parse_stat(b"77 (a) S 1"), None);
@@ -310,7 +331,56 @@ mod tests {
     }
 
     #[test]
-    fn persistent_session_member_times_out_instead_of_looping() {
+    fn surviving_signalled_session_member_stops_after_signalling_once() {
+        let mut child = spawn_session_sleeper();
+        let pid = child.id();
+        let mut pid_signals = Vec::new();
+        let mut group_signals = Vec::new();
+
+        let started = Instant::now();
+        let result = kill_session_with(
+            pid,
+            false,
+            SEARCH_TIMEOUT,
+            |_, sig| {
+                pid_signals.push(sig);
+                Ok(())
+            },
+            |pgrp, sig| {
+                group_signals.push((pgrp, sig));
+                Ok(())
+            },
+        );
+        let elapsed = started.elapsed();
+
+        child.kill().expect("clean up");
+        child.wait().expect("clean up");
+
+        result.expect("surviving member already signalled must return Ok");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "took {elapsed:?}; should stop as soon as no unsignalled process remains"
+        );
+        assert_eq!(pid_signals, [libc::SIGSTOP, libc::SIGKILL]);
+        assert_eq!(group_signals, [(pid, libc::SIGSTOP), (pid, libc::SIGKILL)]);
+    }
+
+    #[test]
+    fn session_cleanup_times_out_when_budget_expires_after_signalling_new_members() {
+        let mut child = spawn_session_sleeper();
+        let pid = child.id();
+
+        let error = kill_session_with(pid, false, Duration::ZERO, |_, _| Ok(()), |_, _| Ok(()))
+            .expect_err("exhausted timeout before clean confirmation pass must return TimedOut");
+
+        child.kill().expect("clean up");
+        child.wait().expect("clean up");
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn refused_signal_returns_error_promptly_when_session_member_survives() {
         let mut child = spawn_session_sleeper();
         let pid = child.id();
 
@@ -318,38 +388,18 @@ mod tests {
         let error = kill_session_with(
             pid,
             false,
-            Duration::from_millis(40),
-            |_, _| Ok(()),
+            SEARCH_TIMEOUT,
+            |_, _| Err(io::Error::from_raw_os_error(libc::EPERM)),
             |_, _| Ok(()),
         )
-        .expect_err("surviving process must time out");
+        .expect_err("refused signal must return an error");
         let elapsed = started.elapsed();
 
         child.kill().expect("clean up");
         child.wait().expect("clean up");
 
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
-    }
-
-    #[test]
-    fn refused_signal_returns_error_when_session_member_survives() {
-        let mut child = spawn_session_sleeper();
-        let pid = child.id();
-
-        let error = kill_session_with(
-            pid,
-            false,
-            Duration::from_millis(40),
-            |_, _| Err(io::Error::from_raw_os_error(libc::EPERM)),
-            |_, _| Ok(()),
-        )
-        .expect_err("refused signal must return an error");
-
-        child.kill().expect("clean up");
-        child.wait().expect("clean up");
-
         assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
     }
 
     #[test]
