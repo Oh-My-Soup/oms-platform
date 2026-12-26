@@ -124,3 +124,13 @@ pub fn is_owned_by_user(path: &Path) -> io::Result<bool> {
 pub fn replace_file(path: &Path, content: &[u8]) -> io::Result<()> {
     atomic_file::replace(path, content, create_new_file)
 }
+
+/// Writes `content` to a private temporary file, flushes it, and atomically publishes it at `path`
+/// only if `path` does not already exist.
+///
+/// Returns `Ok(true)` if this call created `path`, or `Ok(false)` if an entry already existed at
+/// `path` (leaving the existing entry untouched). The parent directory must exist; fails without a
+/// change if it or `path` is a symlink.
+pub fn create_file_if_absent(path: &Path, content: &[u8]) -> io::Result<bool> {
+    atomic_file::create_if_absent(path, content, create_new_file)
+}

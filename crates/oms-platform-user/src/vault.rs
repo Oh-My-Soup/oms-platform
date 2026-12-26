@@ -60,6 +60,9 @@ const _: () = assert!(
         <= MAX_FS_COMPONENT_BYTES
 );
 
+/// Maximum retries when atomic create-if-absent races with a concurrent deletion before reload.
+pub(crate) const MAX_CREATE_RETRIES: usize = 8;
+
 /// Fixed 32-byte master key wrapper with redacted debugging and automatic zeroization on drop.
 ///
 /// Key bytes are never printed in [`fmt::Debug`] (which always formats as `"<redacted>"`),

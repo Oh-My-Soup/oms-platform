@@ -96,6 +96,26 @@ impl MacOsSecurityBackend {
         account: &str,
         key: &MasterKeyBytes,
     ) -> Result<(), VaultError> {
+        self.store_key_with_mode(service, account, key, true)
+            .map(|_| ())
+    }
+
+    pub(super) fn create_key_if_absent(
+        &self,
+        service: &str,
+        account: &str,
+        key: &MasterKeyBytes,
+    ) -> Result<MasterKeyBytes, VaultError> {
+        self.store_key_with_mode(service, account, key, false)
+    }
+
+    fn store_key_with_mode(
+        &self,
+        service: &str,
+        account: &str,
+        key: &MasterKeyBytes,
+        replace: bool,
+    ) -> Result<MasterKeyBytes, VaultError> {
         validate_identifier("service", service)?;
         validate_identifier("account", account)?;
 
@@ -112,7 +132,9 @@ impl MacOsSecurityBackend {
             })?;
 
         let mut hex = encode_key_hex(key);
-        let mut script = format!("add-generic-password -U -s {service} -a {account} -w {hex}\n");
+        let update_flag = if replace { "-U " } else { "" };
+        let mut script =
+            format!("add-generic-password {update_flag}-s {service} -a {account} -w {hex}\n");
         hex.zeroize();
 
         let mut output = write_secret_and_reap(
@@ -123,29 +145,33 @@ impl MacOsSecurityBackend {
             "wait security -i",
         )?;
         // In `-i` interactive mode, `/usr/bin/security` exits 0 on EOF even when
-        // `add-generic-password` fails (e.g. locked keychain / `errSecInteractionNotAllowed`) and
-        // reports errors only on stderr. Fail closed on any non-empty stderr AND verify
-        // persistence by reading back the stored key. Never embed raw stderr in the error message
-        // in case `security -i` echoed the command line containing the hex secret.
+        // `add-generic-password` fails (e.g. locked keychain / `errSecInteractionNotAllowed`, or
+        // `errSecDuplicateItem` when `replace` is false) and reports errors only on stderr. Fail
+        // closed on any non-empty stderr AND verify persistence by reading back the stored key.
+        // Never embed raw stderr in the error message in case `security -i` echoed the command
+        // line containing the hex secret.
         let has_stderr = has_non_whitespace(&output.stderr);
         output.stdout.zeroize();
         output.stderr.zeroize();
 
-        if !output.status.success() {
+        if !output.status.success() || has_stderr {
+            if !replace && let Some(existing) = self.load_key(service, account)? {
+                return Ok(existing);
+            }
+            let reason = if output.status.success() {
+                "add-generic-password reported an error on stderr".to_owned()
+            } else {
+                format!("add-generic-password exited with status {}", output.status)
+            };
             return Err(VaultError::KeychainBackend {
                 backend: "security",
-                reason: format!("add-generic-password exited with status {}", output.status),
-            });
-        }
-        if has_stderr {
-            return Err(VaultError::KeychainBackend {
-                backend: "security",
-                reason: "add-generic-password reported an error on stderr".to_owned(),
+                reason,
             });
         }
 
         match self.load_key(service, account)? {
-            Some(stored) if stored == *key => Ok(()),
+            Some(stored) if stored == *key => Ok(stored),
+            Some(existing) if !replace => Ok(existing),
             Some(_) => Err(VaultError::KeychainBackend {
                 backend: "security",
                 reason: "stored master key failed read-back verification".to_owned(),

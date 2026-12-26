@@ -84,6 +84,14 @@ pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retry_while_open(|| fs::rename(from, to))
 }
 
+pub(super) fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    retry_while_open(|| fs::hard_link(from, to))
+}
+
+pub(super) fn remove_file(path: &Path) -> io::Result<()> {
+    retry_while_open(|| fs::remove_file(path))
+}
+
 /// Repeats `change` for up to about one second while it fails because another program, such as a
 /// virus scanner, has a file open. This blocks the thread.
 ///

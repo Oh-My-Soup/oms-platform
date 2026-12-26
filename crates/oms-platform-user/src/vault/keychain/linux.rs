@@ -261,12 +261,84 @@ impl LinuxSecretToolBackend {
         Ok(())
     }
 
+    fn lookup_presence_once(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<bool>, VaultError> {
+        let mut output = Command::new(&self.executable)
+            .args([
+                "lookup",
+                "--",
+                "oms-service",
+                service,
+                "oms-account",
+                account,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|source| VaultError::Io {
+                context: "invoke secret-tool lookup",
+                source,
+            })?;
+        let has_stderr = has_non_whitespace(&output.stderr);
+        output.stderr.zeroize();
+        if output.status.success() {
+            return Ok(Some(true));
+        }
+        if output.status.code() == Some(1) && !has_stderr {
+            return Ok(None);
+        }
+        Err(VaultError::KeychainBackend {
+            backend: "secret-tool",
+            reason: format!("lookup exited with status {}", output.status),
+        })
+    }
+
+    fn entry_exists(&self, service: &str, account: &str) -> Result<bool, VaultError> {
+        if let Some(present) = self.lookup_presence_once(service, account)? {
+            return Ok(present);
+        }
+        let mut search_output = Command::new(&self.executable)
+            .args([
+                "search",
+                "--",
+                "oms-service",
+                service,
+                "oms-account",
+                account,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|source| VaultError::Io {
+                context: "invoke secret-tool search",
+                source,
+            })?;
+        let decision = classify_secret_tool_search_output(
+            search_output.status.code(),
+            &search_output.stdout,
+            &search_output.stderr,
+        );
+        search_output.stdout.zeroize();
+        search_output.stderr.zeroize();
+        match decision {
+            Ok(()) => Ok(false),
+            Err(search_err) => {
+                if self.lookup_presence_once(service, account)? == Some(true) {
+                    return Ok(true);
+                }
+                Err(search_err)
+            }
+        }
+    }
+
     pub(super) fn delete_key(&self, service: &str, account: &str) -> Result<bool, VaultError> {
         validate_identifier("service", service)?;
         validate_identifier("account", account)?;
 
-        let existed = self.load_key(service, account)?.is_some();
-        if !existed {
+        if !self.entry_exists(service, account)? {
             return Ok(false);
         }
         let status = Command::new(&self.executable)

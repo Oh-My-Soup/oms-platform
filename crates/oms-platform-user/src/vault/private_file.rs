@@ -130,6 +130,81 @@ impl PrivateFileKeyStore {
             .map_err(|error| map_storage_error(path, "write vault key file", error))
     }
 
+    /// Atomically creates a new private file at `path` with `bytes` only if `path` does not
+    /// already exist.
+    ///
+    /// Returns `Ok(true)` if this call created `path`, or `Ok(false)` if an entry already existed
+    /// at `path` (leaving it untouched).
+    pub(crate) fn create_private_blob_if_absent(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<bool, VaultError> {
+        self.ensure_private_dir()?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                verify_existing_file_meta(path, &meta)?;
+                check_private_strict(path)?;
+                return Ok(false);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(VaultError::Io {
+                    context: "inspect existing vault key file",
+                    source,
+                });
+            }
+        }
+        private::create_file_if_absent(path, bytes)
+            .map_err(|error| map_storage_error(path, "create vault key file", error))
+    }
+
+    /// Publishes `created` at the `(service, account)` key path only if absent, reloading the
+    /// persisted winning key if another writer created the file concurrently.
+    ///
+    /// Callers must already hold the vault lock.
+    pub(crate) fn create_key_if_absent_locked(
+        &self,
+        service: &str,
+        account: &str,
+        created: MasterKeyBytes,
+    ) -> Result<MasterKeyBytes, VaultError> {
+        let path = self.key_path(service, account)?;
+        for _ in 0..super::MAX_CREATE_RETRIES {
+            if self.create_private_blob_if_absent(&path, created.as_bytes())? {
+                return Ok(created);
+            }
+            if let Some(existing) = self.load_key(service, account)? {
+                return Ok(existing);
+            }
+        }
+        Err(VaultError::Io {
+            context: "create vault master key",
+            source: io::Error::other("concurrent modification prevented master key creation"),
+        })
+    }
+
+    fn load_or_create_key_with<F>(
+        &self,
+        service: &str,
+        account: &str,
+        before_create: F,
+    ) -> Result<MasterKeyBytes, VaultError>
+    where
+        F: FnOnce(),
+    {
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let _vault_lock = super::lock::acquire_vault_lock(Some(&self.root_dir))?;
+        if let Some(existing) = self.load_key(service, account)? {
+            return Ok(existing);
+        }
+        let created = MasterKeyBytes::generate()?;
+        before_create();
+        self.create_key_if_absent_locked(service, account, created)
+    }
+
     /// Reads up to `max_bytes` from a verified private regular file at `path`, returning `Ok(None)`
     /// when absent or failing closed if permissions/ownership/symlink checks fail or the file
     /// exceeds `max_bytes`.
@@ -296,16 +371,7 @@ impl MasterKeyStore for PrivateFileKeyStore {
         service: &str,
         account: &str,
     ) -> Result<MasterKeyBytes, VaultError> {
-        if let Some(existing) = self.load_key(service, account)? {
-            return Ok(existing);
-        }
-        let _vault_lock = super::lock::acquire_vault_lock(Some(&self.root_dir))?;
-        if let Some(existing) = self.load_key(service, account)? {
-            return Ok(existing);
-        }
-        let created = MasterKeyBytes::generate()?;
-        self.store_key(service, account, &created)?;
-        Ok(created)
+        self.load_or_create_key_with(service, account, || {})
     }
 
     fn rotate_key(&self, service: &str, account: &str) -> Result<MasterKeyBytes, VaultError> {
@@ -424,5 +490,40 @@ fn map_storage_error(path: &Path, context: &'static str, error: io::Error) -> Va
             context,
             source: error,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn load_or_create_converges_without_clobbering_when_another_process_creates_key_first() {
+        let temp = TempDir::new().unwrap();
+        let vault_dir = temp.path().join("vault");
+        let process_a = PrivateFileKeyStore::new(vault_dir.clone());
+        let process_b = PrivateFileKeyStore::new(vault_dir);
+        let winner_key = MasterKeyBytes::from_array([0x42; MASTER_KEY_LEN]);
+        let key_path = process_a.key_path("oms.auth", "raced").unwrap();
+
+        // Simulate an external writer publishing `winner_key` after Process B observed absence and
+        // generated its own candidate key: atomic create-if-absent must never overwrite it.
+        let returned_by_b = process_b
+            .load_or_create_key_with("oms.auth", "raced", || {
+                assert!(
+                    process_a
+                        .create_private_blob_if_absent(&key_path, winner_key.as_bytes())
+                        .unwrap()
+                );
+            })
+            .unwrap();
+
+        assert_eq!(returned_by_b, winner_key);
+        assert_eq!(
+            process_a.load_key("oms.auth", "raced").unwrap(),
+            Some(winner_key)
+        );
     }
 }

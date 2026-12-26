@@ -287,6 +287,32 @@ impl OsKeychainKeyStore {
         }
     }
 
+    fn create_key_if_absent_raw(
+        &self,
+        service: &str,
+        account: &str,
+        created: MasterKeyBytes,
+    ) -> Result<MasterKeyBytes, VaultError> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            ActiveBackend::LinuxSecretTool(backend) => {
+                backend.store_key(service, account, &created)?;
+                Ok(created)
+            }
+            #[cfg(target_os = "macos")]
+            ActiveBackend::MacOsSecurity(backend) => {
+                backend.create_key_if_absent(service, account, &created)
+            }
+            #[cfg(windows)]
+            ActiveBackend::WindowsDpapi(backend) => {
+                backend.create_key_if_absent(service, account, created)
+            }
+            ActiveBackend::PrivateFile(store) => {
+                store.create_key_if_absent_locked(service, account, created)
+            }
+        }
+    }
+
     fn delete_key_raw(&self, service: &str, account: &str) -> Result<bool, VaultError> {
         match &self.backend {
             #[cfg(target_os = "linux")]
@@ -351,8 +377,23 @@ fn resolve_os_lock_dir(backend: &ActiveBackend, fallback_dir: Option<PathBuf>) -
     #[cfg(not(windows))]
     let _ = backend;
 
-    fallback_dir
-        .or_else(|| crate::data_home().map(|base| base.join(crate::SHARED_DIR_NAME).join("vault")))
+    let dir = fallback_dir
+        .or_else(|| crate::data_home().map(|base| base.join(crate::SHARED_DIR_NAME).join("vault")));
+    #[cfg(target_os = "linux")]
+    {
+        dir.or_else(fallback_runtime_lock_dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        dir
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fallback_runtime_lock_dir() -> Option<PathBuf> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let path = PathBuf::from(runtime_dir);
+    path.is_absolute().then(|| path.join("oms-vault-locks"))
 }
 
 impl MasterKeyStore for OsKeychainKeyStore {
@@ -405,9 +446,9 @@ impl MasterKeyStore for OsKeychainKeyStore {
             return Ok(existing);
         }
         let created = MasterKeyBytes::generate()?;
-        self.store_key_raw(service, account, &created)?;
+        let persisted = self.create_key_if_absent_raw(service, account, created)?;
         self.persist_marker_if_needed_locked(recorded)?;
-        Ok(created)
+        Ok(persisted)
     }
 
     fn rotate_key(&self, service: &str, account: &str) -> Result<MasterKeyBytes, VaultError> {

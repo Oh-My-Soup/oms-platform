@@ -80,4 +80,36 @@ impl WindowsDpapiBackend {
         let path = self.blob_path(service, account)?;
         self.storage.delete_private_blob(&path)
     }
+
+    pub(super) fn create_key_if_absent(
+        &self,
+        service: &str,
+        account: &str,
+        created: MasterKeyBytes,
+    ) -> Result<MasterKeyBytes, VaultError> {
+        let path = self.blob_path(service, account)?;
+        let entropy = Self::entropy(service, account);
+        let ciphertext =
+            crate::windows::dpapi_protect(created.as_bytes(), &entropy).map_err(|_| {
+                VaultError::KeychainBackend {
+                    backend: "windows-dpapi",
+                    reason: "CryptProtectData failed".to_owned(),
+                }
+            })?;
+        for _ in 0..crate::vault::MAX_CREATE_RETRIES {
+            if self
+                .storage
+                .create_private_blob_if_absent(&path, &ciphertext)?
+            {
+                return Ok(created);
+            }
+            if let Some(existing) = self.load_key(service, account)? {
+                return Ok(existing);
+            }
+        }
+        Err(VaultError::Io {
+            context: "create Windows DPAPI vault master key",
+            source: std::io::Error::other("concurrent modification prevented master key creation"),
+        })
+    }
 }

@@ -43,6 +43,14 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     system::rename(from, to)
 }
 
+pub(crate) fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    system::hard_link(from, to)
+}
+
+pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+    system::remove_file(path)
+}
+
 /// Flushes the entries of a directory to disk, so that a rename in it survives a power failure.
 ///
 /// Does nothing on Windows, where NTFS keeps such changes in its journal and a directory cannot be

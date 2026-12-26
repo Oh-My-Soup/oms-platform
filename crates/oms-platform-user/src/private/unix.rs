@@ -104,6 +104,13 @@ pub(super) fn open_or_create_file(path: &Path) -> io::Result<File> {
 /// without opening a normal file descriptor (closing a non-`O_PATH` descriptor of a SQLite
 /// database would drop the POSIX `fcntl` locks that this process holds on it).
 pub(super) fn restrict_existing(path: &Path) -> io::Result<()> {
+    restrict_existing_with(path, restrict_existing_file)
+}
+
+fn restrict_existing_with<F>(path: &Path, restrict_file: F) -> io::Result<()>
+where
+    F: FnOnce(&Path, u32) -> io::Result<()>,
+{
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(symlink_refused(path));
@@ -112,8 +119,10 @@ pub(super) fn restrict_existing(path: &Path) -> io::Result<()> {
     check_owner(meta.uid(), user)?;
     if meta.is_dir() {
         restrict_existing_dir(path, user)
+    } else if meta.is_file() && (meta.mode() & 0o7777) == FILE_MODE {
+        Ok(())
     } else {
-        restrict_existing_file(path, user)
+        restrict_file(path, user)
     }
 }
 
@@ -226,6 +235,9 @@ fn restrict_existing_file_via_opath(path: &Path, user: u32) -> io::Result<()> {
         ));
     }
     check_owner(stat.st_uid, user)?;
+    if (stat.st_mode & 0o7777) == FILE_MODE_T {
+        return Ok(());
+    }
 
     let proc_path =
         CString::new(format!("/proc/self/fd/{}", descriptor.as_raw_fd())).map_err(|_| {
@@ -794,5 +806,67 @@ mod tests {
             !process_holds_fcntl_write_lock(&locked_path),
             "lock probe should observe release after closing the locked file"
         );
+    }
+
+    #[test]
+    fn restrict_existing_skips_chmod_for_already_private_regular_files() {
+        let root = TempDir::new().unwrap();
+        let private_file = root.path().join("already-private");
+        drop(private::create_new_file(&private_file).unwrap());
+        assert_eq!(mode_of(&private_file), 0o600);
+
+        restrict_existing_with(&private_file, |_, _| {
+            panic!("restrict_existing must not invoke chmod on an already-0600 regular file")
+        })
+        .unwrap();
+        assert_eq!(mode_of(&private_file), 0o600);
+
+        // Symlinks pointing at a 0600 file must still fail closed without short-circuiting.
+        let link = root.path().join("private-link");
+        symlink(&private_file, &link).unwrap();
+        let link_err = restrict_existing_with(&link, |_, _| {
+            panic!("symlink must be rejected before restrict_file")
+        })
+        .unwrap_err();
+        assert_eq!(link_err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            link_err.to_string(),
+            format!("`{}` is a symlink", link.display())
+        );
+
+        // Loose permissions must still invoke the file-restriction callback and tighten to 0600.
+        for loose_mode in [0o644_u32, 0o640] {
+            fs::set_permissions(&private_file, Permissions::from_mode(loose_mode)).unwrap();
+            let mut called = false;
+            restrict_existing_with(&private_file, |path, user| {
+                called = true;
+                restrict_existing_file(path, user)
+            })
+            .unwrap();
+            assert!(
+                called,
+                "expected restrict_file to run for mode {loose_mode:o}"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&private_file).unwrap().mode() & 0o7777,
+                0o600
+            );
+        }
+        // Special bits (e.g. sticky bit) must also bypass the 0600 fast path when supported.
+        if fs::set_permissions(&private_file, Permissions::from_mode(0o1600)).is_ok()
+            && (fs::symlink_metadata(&private_file).unwrap().mode() & 0o7777) == 0o1600
+        {
+            let mut called = false;
+            restrict_existing_with(&private_file, |path, user| {
+                called = true;
+                restrict_existing_file(path, user)
+            })
+            .unwrap();
+            assert!(called, "expected restrict_file to strip sticky bit");
+            assert_eq!(
+                fs::symlink_metadata(&private_file).unwrap().mode() & 0o7777,
+                0o600
+            );
+        }
     }
 }
