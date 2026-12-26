@@ -106,6 +106,16 @@ pub(super) fn create_new_file(path: &Path) -> io::Result<File> {
     )
 }
 
+/// The flag keeps a symlink at the path from being followed.
+pub(super) fn create_new_read_write_file(path: &Path) -> io::Result<File> {
+    create_file(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        CREATE_NEW,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+}
+
 pub(super) fn create_public_file(path: &Path) -> io::Result<File> {
     File::create_new(path)
 }

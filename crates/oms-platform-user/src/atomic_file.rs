@@ -136,6 +136,47 @@ fn publish_if_absent(
     }
 }
 
+/// Flushes a verified, privately staged file and atomically replaces `target` with it.
+///
+/// The caller must already have written and verified the contents of `file` at `staged_path` and
+/// applied any target permissions on the open handle. On Unix, the descriptor (and any exclusive
+/// OS file lock held on it) stays live across `sync_all()` and `rename()`, closing only after
+/// `rename()` completes so concurrent openers cannot mutate `staged_path` between flush and
+/// commit. On Windows, the lock is released and the handle closed right after `sync_all()` because
+/// Windows forbids renaming an open file.
+///
+/// Both `staged_path` and `target` must reside in the same parent directory. Fails without modifying
+/// `target` if the parent directory, `staged_path`, or `target` is a symlink.
+pub(crate) fn commit_staged_file(file: File, staged_path: &Path, target: &Path) -> io::Result<()> {
+    let (parent, _file_name) = target_parts(target)?;
+    refuse_link(parent)?;
+    refuse_link(target)?;
+    refuse_link(staged_path)?;
+
+    file.sync_all()?;
+
+    // A link can have appeared while the staged file was being flushed.
+    refuse_link(parent)?;
+    refuse_link(target)?;
+    refuse_link(staged_path)?;
+
+    #[cfg(unix)]
+    {
+        let renamed = rename(staged_path, target);
+        drop(file.unlock());
+        drop(file);
+        renamed?;
+    }
+    #[cfg(not(unix))]
+    {
+        drop(file.unlock());
+        drop(file);
+        rename(staged_path, target)?;
+    }
+
+    sync_directory(parent)
+}
+
 /// Fails if `path` is a symlink or, on Windows, a junction.
 pub(crate) fn refuse_link(path: &Path) -> io::Result<()> {
     if path.is_symlink() {
