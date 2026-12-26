@@ -136,6 +136,30 @@ fn publish_if_absent(
     }
 }
 
+/// Flushes a verified, privately staged file and atomically replaces `target` with it.
+///
+/// The caller must already have written and verified the contents of `file` at `staged_path`,
+/// applied any target permissions on the open handle, and released any OS file locks on `file`.
+/// Both `staged_path` and `target` must reside in the same parent directory. Fails without modifying
+/// `target` if the parent directory, `staged_path`, or `target` is a symlink.
+pub(crate) fn commit_staged_file(file: File, staged_path: &Path, target: &Path) -> io::Result<()> {
+    let (parent, _file_name) = target_parts(target)?;
+    refuse_link(parent)?;
+    refuse_link(target)?;
+    refuse_link(staged_path)?;
+
+    file.sync_all()?;
+    drop(file);
+
+    // A link can have appeared while the staged file was being flushed.
+    refuse_link(parent)?;
+    refuse_link(target)?;
+    refuse_link(staged_path)?;
+
+    rename(staged_path, target)?;
+    sync_directory(parent)
+}
+
 /// Fails if `path` is a symlink or, on Windows, a junction.
 pub(crate) fn refuse_link(path: &Path) -> io::Result<()> {
     if path.is_symlink() {

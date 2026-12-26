@@ -73,6 +73,12 @@ pub fn create_new_file(path: &Path) -> io::Result<File> {
     system::create_new_file(path)
 }
 
+/// Creates a private file and opens it for reading and writing. Fails if the path exists, also as a
+/// symlink.
+pub(crate) fn create_new_read_write_file(path: &Path) -> io::Result<File> {
+    system::create_new_read_write_file(path)
+}
+
 pub(crate) fn create_public_file(path: &Path) -> io::Result<File> {
     system::create_public_file(path)
 }

@@ -83,6 +83,15 @@ pub(super) fn create_new_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+pub(super) fn create_new_read_write_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .open(path)
+}
+
 /// The mode is set again because the umask can take read permission away.
 pub(super) fn create_public_file(path: &Path) -> io::Result<File> {
     let file = create_new_file(path)?;
