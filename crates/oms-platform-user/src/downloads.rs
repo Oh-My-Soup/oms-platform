@@ -94,12 +94,16 @@ impl<T: DownloadTransportPort> VerifiedDownloader<T> {
             return Err(DownloadError::Cancelled);
         }
 
+        let started_at = Instant::now();
         let targets = prepare_verified_targets(&spec.destination_dir, &spec.relative_path)?;
         if spec.skip_if_verified
             && let Some(bytes_total) = verify_existing_destination_digest(
                 &targets.destination_path,
                 &spec.expected_sha256,
                 spec.max_bytes,
+                spec.file_mode,
+                &spec.cancellation,
+                Some((started_at, spec.overall_timeout)),
             )?
         {
             return Ok(DownloadOutcome {
@@ -133,8 +137,26 @@ impl<T: DownloadTransportPort> VerifiedDownloader<T> {
         // If a previous run wrote every byte into `.part` and crashed right before atomic commit,
         // verify and commit immediately without issuing a `Range` request past EOF.
         if staged.existing_len > 0 {
-            let (existing_digest, hashed_len) =
-                hash_open_file_bounded(&mut staged.file, spec.max_bytes)?;
+            let (existing_digest, hashed_len) = match hash_open_file_bounded(
+                &mut staged.file,
+                spec.max_bytes,
+                &spec.cancellation,
+                Some((started_at, spec.overall_timeout)),
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    if matches!(
+                        error,
+                        DownloadError::Cancelled | DownloadError::SizeLimitExceeded { .. }
+                    ) {
+                        cleanup_staging_files(staged.file, &targets);
+                    } else {
+                        drop(staged.file.unlock());
+                        drop(staged.file);
+                    }
+                    return Err(error);
+                }
+            };
             if hashed_len == staged.existing_len && existing_digest.ct_eq(&spec.expected_sha256) {
                 if spec.cancellation.is_cancelled() {
                     cleanup_staging_files(staged.file, &targets);
@@ -161,7 +183,6 @@ impl<T: DownloadTransportPort> VerifiedDownloader<T> {
                 })?;
         }
 
-        let started_at = Instant::now();
         let mut state = TransferState {
             current_len: staged.existing_len,
             bytes_downloaded: 0,
@@ -212,8 +233,26 @@ impl<T: DownloadTransportPort> VerifiedDownloader<T> {
             context: "flush staged download before verification",
             source,
         })?;
-        let (actual_digest, verified_len) =
-            hash_open_file_bounded(&mut staged.file, spec.max_bytes)?;
+        let (actual_digest, verified_len) = match hash_open_file_bounded(
+            &mut staged.file,
+            spec.max_bytes,
+            &spec.cancellation,
+            Some((started_at, spec.overall_timeout)),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                if matches!(
+                    error,
+                    DownloadError::Cancelled | DownloadError::SizeLimitExceeded { .. }
+                ) {
+                    cleanup_staging_files(staged.file, &targets);
+                } else {
+                    drop(staged.file.unlock());
+                    drop(staged.file);
+                }
+                return Err(error);
+            }
+        };
         if verified_len != state.current_len || !actual_digest.ct_eq(&spec.expected_sha256) {
             cleanup_staging_files(staged.file, &targets);
             return Err(DownloadError::DigestMismatch {
@@ -329,6 +368,15 @@ impl<T: DownloadTransportPort> VerifiedDownloader<T> {
                 }
                 RacedOutcome::Ready(Err(error)) => return Err(DownloadError::Transport(error)),
             };
+
+            if let Some(total) = response.total_bytes
+                && total > session.spec.max_bytes
+            {
+                return Err(DownloadError::SizeLimitExceeded {
+                    limit: session.spec.max_bytes,
+                    observed: total,
+                });
+            }
 
             match reconcile_response_status(
                 session.spec,
@@ -518,10 +566,7 @@ fn reconcile_response_status(
     match response.status {
         DownloadStreamStatus::FullContent => {
             if state.current_len > 0 {
-                reset_staging_to_zero(part_file, &targets.meta_path)?;
-                state.current_len = 0;
-                state.resumed_offset = None;
-                state.restarted_from_zero = true;
+                trigger_full_restart(spec, targets, part_file, validators, state)?;
             }
             *validators = response_validators;
             persist_validators(&targets.meta_path, validators)?;
@@ -542,10 +587,7 @@ fn reconcile_response_status(
             }
 
             if offset == 0 {
-                reset_staging_to_zero(part_file, &targets.meta_path)?;
-                state.current_len = 0;
-                state.resumed_offset = None;
-                state.restarted_from_zero = true;
+                trigger_full_restart(spec, targets, part_file, validators, state)?;
                 *validators = response_validators;
                 persist_validators(&targets.meta_path, validators)?;
                 return Ok(StatusAction::Proceed);
@@ -617,14 +659,21 @@ fn validate_announced_limits(
                 observed: declared_end,
             });
         }
-        if let Some(total) = response.total_bytes
-            && declared_end > total
-        {
-            return Err(DownloadError::ProtocolViolation {
-                reason: format!(
-                    "declared response end {declared_end} exceeds total length {total}"
-                ),
-            });
+        if let Some(total) = response.total_bytes {
+            if declared_end > total {
+                return Err(DownloadError::ProtocolViolation {
+                    reason: format!(
+                        "declared response end {declared_end} exceeds total length {total}"
+                    ),
+                });
+            }
+            if matches!(response.status, DownloadStreamStatus::FullContent) && content_len < total {
+                return Err(DownloadError::ProtocolViolation {
+                    reason: format!(
+                        "FullContent Content-Length ({content_len}) is shorter than total length ({total})"
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -686,6 +735,18 @@ where
                         },
                     ));
                 }
+                if let Some(expected_total) = response.total_bytes
+                    && session.state.current_len < expected_total
+                {
+                    return Ok(StreamOutcome::RetryableFailure(
+                        DownloadTransportError::Transient {
+                            message: format!(
+                                "stream ended prematurely at {} of {expected_total} total bytes",
+                                session.state.current_len
+                            ),
+                        },
+                    ));
+                }
                 return Ok(StreamOutcome::Complete);
             }
             RacedOutcome::Ready(Err(DownloadTransportError::Cancelled)) => {
@@ -735,6 +796,15 @@ where
             return Err(DownloadError::ProtocolViolation {
                 reason: format!(
                     "stream exceeded declared Content-Length ({next_stream_read} > {expected_len})"
+                ),
+            });
+        }
+        if let Some(expected_total) = response.total_bytes
+            && next_len > expected_total
+        {
+            return Err(DownloadError::ProtocolViolation {
+                reason: format!(
+                    "stream exceeded declared total length ({next_len} > {expected_total})"
                 ),
             });
         }

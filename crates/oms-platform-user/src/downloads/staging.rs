@@ -10,11 +10,12 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read as _, Seek as _, SeekFrom},
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use sha2::{Digest as _, Sha256};
 
-use super::{DownloadError, DownloadFileMode, Sha256Digest};
+use super::{DownloadCancellationToken, DownloadError, DownloadFileMode, Sha256Digest};
 use crate::{atomic_file, paths, private};
 
 /// Standard single-component filename limit across Linux, macOS, and Windows.
@@ -373,12 +374,30 @@ fn verify_destination_slot(destination_path: &Path) -> Result<(), DownloadError>
     }
 }
 
-/// Verifies whether an existing regular destination file matches `expected_sha256` within
-/// `max_bytes` without following symlinks.
+/// Maximum retries when opening `.part` races with concurrent creation, deletion, or commit.
+const MAX_STAGING_OPEN_ATTEMPTS: usize = 8;
+
+#[cfg(unix)]
+const fn expected_unix_mode(file_mode: DownloadFileMode) -> u32 {
+    match file_mode {
+        DownloadFileMode::Private => 0o600,
+        DownloadFileMode::PrivateExecutable => 0o700,
+    }
+}
+
+/// Verifies whether an existing private regular destination file matches `file_mode` and
+/// `expected_sha256` within `max_bytes` without following symlinks.
+///
+/// Fails closed with [`DownloadError::InsecurePermissions`] if the existing destination is
+/// accessible by other users, owned by another user, or has multiple hard links. Returns
+/// `Ok(None)` if the file is missing, differs in requested owner mode, or differs in digest.
 pub(super) fn verify_existing_destination_digest(
     destination_path: &Path,
     expected_sha256: &Sha256Digest,
     max_bytes: u64,
+    file_mode: DownloadFileMode,
+    cancellation: &DownloadCancellationToken,
+    deadline: Option<(Instant, Duration)>,
 ) -> Result<Option<u64>, DownloadError> {
     let meta = match fs::symlink_metadata(destination_path) {
         Ok(meta) => meta,
@@ -401,25 +420,31 @@ pub(super) fn verify_existing_destination_digest(
             reason: "destination path exists and is not a regular file",
         });
     }
-    if meta.len() > max_bytes {
-        return Ok(None);
-    }
+    private::check_private(destination_path).map_err(|error| {
+        map_platform_error(
+            destination_path,
+            "verify existing destination permissions",
+            error,
+        )
+    })?;
 
     let mut file = open_regular_nofollow(destination_path, false)?;
-    let opened_meta = file.metadata().map_err(|source| DownloadError::Io {
-        context: "stat opened destination file",
-        source,
-    })?;
-    if opened_meta.file_type().is_symlink() {
-        return Err(DownloadError::SymlinkRefused {
-            path: destination_path.to_path_buf(),
-        });
+    let opened_meta = verify_opened_private_regular(destination_path, &file)?;
+
+    #[cfg(unix)]
+    {
+        if (opened_meta.mode() & 0o777) != expected_unix_mode(file_mode) {
+            return Ok(None);
+        }
     }
-    if !opened_meta.is_file() || opened_meta.len() > max_bytes {
+    #[cfg(not(unix))]
+    let _ = file_mode;
+
+    if opened_meta.len() > max_bytes {
         return Ok(None);
     }
 
-    match hash_open_file_bounded(&mut file, max_bytes) {
+    match hash_open_file_bounded(&mut file, max_bytes, cancellation, deadline) {
         Ok((digest, len)) if digest.ct_eq(expected_sha256) => Ok(Some(len)),
         Ok(_) | Err(DownloadError::SizeLimitExceeded { .. }) => Ok(None),
         Err(error) => Err(error),
@@ -427,21 +452,15 @@ pub(super) fn verify_existing_destination_digest(
 }
 
 /// Opens an existing verified private `.part` file or creates a fresh private `.part` file,
-/// acquiring a non-blocking exclusive OS lock on the handle.
+/// acquiring a non-blocking exclusive OS lock before inspecting file metadata or size, and
+/// confirming path-to-inode identity on Unix so a committed or replaced inode is never mutated.
 pub(super) fn open_or_create_staging_file(
     part_path: &Path,
     max_bytes: u64,
 ) -> Result<StagedPartFile, DownloadError> {
-    for _ in 0..2 {
-        match private::create_new_read_write_file(part_path) {
-            Ok(file) => {
-                verify_opened_private_regular(part_path, &file)?;
-                lock_staging_file(part_path, &file)?;
-                return Ok(StagedPartFile {
-                    file,
-                    existing_len: 0,
-                });
-            }
+    for _ in 0..MAX_STAGING_OPEN_ATTEMPTS {
+        let file = match private::create_new_read_write_file(part_path) {
+            Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let meta = match fs::symlink_metadata(part_path) {
                     Ok(meta) => meta,
@@ -468,7 +487,7 @@ pub(super) fn open_or_create_staging_file(
                     map_platform_error(part_path, "verify staging file permissions", err)
                 })?;
 
-                let file = match open_regular_nofollow(part_path, true) {
+                match open_regular_nofollow(part_path, true) {
                     Ok(file) => file,
                     Err(DownloadError::Io { source, .. })
                         if source.kind() == ErrorKind::NotFound =>
@@ -476,34 +495,93 @@ pub(super) fn open_or_create_staging_file(
                         continue;
                     }
                     Err(err) => return Err(err),
-                };
-                let opened_meta = verify_opened_private_regular(part_path, &file)?;
-                lock_staging_file(part_path, &file)?;
-
-                let existing_len = opened_meta.len();
-                if existing_len > max_bytes {
-                    drop(file.unlock());
-                    drop(file);
-                    return Err(DownloadError::SizeLimitExceeded {
-                        limit: max_bytes,
-                        observed: existing_len,
-                    });
                 }
-                return Ok(StagedPartFile { file, existing_len });
             }
             Err(error) => {
                 return Err(map_platform_error(part_path, "create staging file", error));
             }
+        };
+
+        lock_staging_file(part_path, &file)?;
+
+        let opened_meta = match verify_opened_private_regular(part_path, &file) {
+            Ok(meta) => meta,
+            Err(error) => {
+                drop(file.unlock());
+                drop(file);
+                return Err(error);
+            }
+        };
+
+        match confirm_locked_path_identity(part_path, &opened_meta)? {
+            PathIdentity::Matched => {}
+            PathIdentity::Stale => {
+                drop(file.unlock());
+                drop(file);
+                continue;
+            }
         }
+
+        let existing_len = opened_meta.len();
+        if existing_len > max_bytes {
+            drop(file.unlock());
+            drop(file);
+            return Err(DownloadError::SizeLimitExceeded {
+                limit: max_bytes,
+                observed: existing_len,
+            });
+        }
+        return Ok(StagedPartFile { file, existing_len });
     }
 
     Err(DownloadError::Io {
         context: "open staging file",
         source: io::Error::new(
             ErrorKind::NotFound,
-            "staging file vanished concurrently while opening",
+            "staging file moved or vanished concurrently while opening",
         ),
     })
+}
+
+enum PathIdentity {
+    Matched,
+    Stale,
+}
+
+fn confirm_locked_path_identity(
+    part_path: &Path,
+    opened_meta: &fs::Metadata,
+) -> Result<PathIdentity, DownloadError> {
+    let path_meta = match fs::symlink_metadata(part_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(PathIdentity::Stale),
+        Err(source) => {
+            return Err(DownloadError::Io {
+                context: "re-stat locked staging path",
+                source,
+            });
+        }
+    };
+    if path_meta.file_type().is_symlink() {
+        return Err(DownloadError::SymlinkRefused {
+            path: part_path.to_path_buf(),
+        });
+    }
+    if !path_meta.is_file() {
+        return Err(DownloadError::InvalidPath {
+            path: part_path.to_path_buf(),
+            reason: "staging path is no longer a regular file",
+        });
+    }
+    #[cfg(unix)]
+    {
+        if opened_meta.dev() != path_meta.dev() || opened_meta.ino() != path_meta.ino() {
+            return Ok(PathIdentity::Stale);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = opened_meta;
+    Ok(PathIdentity::Matched)
 }
 
 fn lock_staging_file(part_path: &Path, file: &File) -> Result<(), DownloadError> {
@@ -576,15 +654,23 @@ fn verify_opened_private_regular(path: &Path, file: &File) -> Result<fs::Metadat
                 reason: "opened staging file is accessible by other users".to_owned(),
             });
         }
+        if meta.nlink() != 1 {
+            return Err(DownloadError::InsecurePermissions {
+                path: path.to_path_buf(),
+                reason: format!("opened file has {} hard links; expected 1", meta.nlink()),
+            });
+        }
     }
     Ok(meta)
 }
 
 /// Computes the SHA-256 digest of `file` from offset `0` in bounded streaming chunks, rejecting
-/// files exceeding `max_bytes`.
+/// files exceeding `max_bytes` and aborting promptly on cancellation or overall deadline expiry.
 pub(super) fn hash_open_file_bounded(
     file: &mut File,
     max_bytes: u64,
+    cancellation: &DownloadCancellationToken,
+    deadline: Option<(Instant, Duration)>,
 ) -> Result<(Sha256Digest, u64), DownloadError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|source| DownloadError::Io {
@@ -596,6 +682,16 @@ pub(super) fn hash_open_file_bounded(
     let mut total_read = 0_u64;
 
     loop {
+        if cancellation.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        if let Some((started_at, overall_timeout)) = deadline
+            && started_at.elapsed() >= overall_timeout
+        {
+            return Err(DownloadError::TimedOut {
+                stage: "SHA-256 verification",
+            });
+        }
         let bytes_read = file.read(&mut buffer).map_err(|source| DownloadError::Io {
             context: "read file for SHA-256 verification",
             source,
@@ -628,6 +724,9 @@ pub(super) fn hash_open_file_bounded(
         total_read = next_total;
     }
 
+    if cancellation.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     let raw_digest: [u8; 32] = hasher.finalize().into();
     Ok((Sha256Digest::from_bytes(raw_digest), total_read))
 }
@@ -791,12 +890,8 @@ pub(super) fn commit_verified_staging(
 
     #[cfg(unix)]
     {
-        let unix_mode = match file_mode {
-            DownloadFileMode::Private => 0o600,
-            DownloadFileMode::PrivateExecutable => 0o700,
-        };
         part_file
-            .set_permissions(fs::Permissions::from_mode(unix_mode))
+            .set_permissions(fs::Permissions::from_mode(expected_unix_mode(file_mode)))
             .map_err(|source| DownloadError::Io {
                 context: "set permissions on verified staging file",
                 source,
@@ -805,7 +900,6 @@ pub(super) fn commit_verified_staging(
     #[cfg(not(unix))]
     let _ = file_mode;
 
-    drop(part_file.unlock());
     atomic_file::commit_staged_file(part_file, &targets.part_path, &targets.destination_path)
         .map_err(|error| {
             if targets.destination_path.is_symlink() {
@@ -836,12 +930,29 @@ pub(super) fn commit_verified_staging(
     })
 }
 
-/// Unlocks and closes the staging file handle before deleting `.part` and `.part.meta`.
+/// Removes `.part` and `.part.meta` cleanly; on Unix unlinks `.part` while still holding the
+/// exclusive lock (after confirming inode identity) before releasing and closing the handle.
 pub(super) fn cleanup_staging_files(part_file: File, targets: &VerifiedTargets) {
-    drop(part_file.unlock());
-    drop(part_file);
-    if fs::symlink_metadata(&targets.part_path).is_ok_and(|meta| meta.is_file()) {
-        drop(paths::remove_file(&targets.part_path));
+    #[cfg(unix)]
+    {
+        if let Ok(opened_meta) = part_file.metadata()
+            && matches!(
+                confirm_locked_path_identity(&targets.part_path, &opened_meta),
+                Ok(PathIdentity::Matched)
+            )
+        {
+            drop(paths::remove_file(&targets.part_path));
+        }
+        drop(part_file.unlock());
+        drop(part_file);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(part_file.unlock());
+        drop(part_file);
+        if fs::symlink_metadata(&targets.part_path).is_ok_and(|meta| meta.is_file()) {
+            drop(paths::remove_file(&targets.part_path));
+        }
     }
     drop(remove_validator_meta(&targets.meta_path));
     drop(paths::sync_directory(&targets.parent_dir));
