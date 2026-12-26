@@ -18,7 +18,7 @@ use std::{
 use oms_platform_user::{
     downloads::{
         DownloadBoxFuture, DownloadCancellationToken, DownloadChunkStream, DownloadError,
-        DownloadFileMode, DownloadRequest, DownloadResolution, DownloadRetryPolicy, DownloadSpec,
+        DownloadRequest, DownloadResolution, DownloadRetryPolicy, DownloadSpec,
         DownloadStreamResponse, DownloadStreamStatus, DownloadTransportError,
         DownloadTransportPort, Sha256Digest, VerifiedDownloader,
     },
@@ -125,6 +125,8 @@ async fn hard_linked_staging_file_is_refused_and_cannot_corrupt_aliased_target()
 #[tokio::test]
 async fn skip_if_verified_rejects_insecure_permissions_and_replaces_wrong_file_mode() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use oms_platform_user::downloads::DownloadFileMode;
 
     let root = TempDir::new().unwrap();
     let dest_dir = trusted_dest_dir(&root);
