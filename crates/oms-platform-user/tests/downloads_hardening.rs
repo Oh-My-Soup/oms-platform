@@ -898,6 +898,197 @@ async fn adversarial_source_swap_before_commit_never_publishes_unverified_bytes(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn concurrent_parent_writer_replacing_part_during_commit_never_publishes_unverified_bytes() {
+    use std::{
+        os::unix::fs::PermissionsExt as _,
+        sync::{
+            Condvar,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    const ITERATIONS: usize = 32;
+    const TRUSTED_OLD: &[u8] = b"existing-trusted-version";
+    const VERIFIED_NEW: &[u8] = b"verified-concurrent-commit-payload-0123456789";
+    const EVIL_BYTES: &[u8] = b"EVIL-UNVERIFIED-CONCURRENT-BYTES";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AttackerPhase {
+        Idle,
+        Attacking,
+        Stop,
+    }
+
+    let root = TempDir::new().unwrap();
+    let dest_dir = trusted_dest_dir(&root);
+    let existing_dest = dest_dir.join("raced-commit.bin");
+    let expected = sha256_of(VERIFIED_NEW);
+    let spec = DownloadSpec::new(
+        "https://downloads.example.invalid/raced-commit.bin",
+        &dest_dir,
+        "raced-commit.bin",
+        expected,
+        1024,
+    );
+    let part_path = spec.part_path().unwrap();
+    let moved_part = dest_dir.join("raced-commit.bin.part.moved");
+    let evil_stage = root.path().join("evil-stage");
+
+    let phase_sync = Arc::new((Mutex::new(AttackerPhase::Idle), Condvar::new()));
+    let attacker_active = Arc::new((Mutex::new(false), Condvar::new()));
+    let swaps_performed = Arc::new(AtomicUsize::new(0));
+
+    let attacker_phase = Arc::clone(&phase_sync);
+    let attacker_active_flag = Arc::clone(&attacker_active);
+    let attacker_swaps = Arc::clone(&swaps_performed);
+    let attacker_part = part_path.clone();
+    let attacker_moved = moved_part.clone();
+    let attacker_evil = evil_stage.clone();
+
+    let attacker = thread::spawn(move || {
+        let mut round = 0_usize;
+        loop {
+            let phase = {
+                let (lock, cv) = &*attacker_phase;
+                let mut guard = lock.lock().unwrap();
+                while *guard == AttackerPhase::Idle {
+                    guard = cv.wait(guard).unwrap();
+                }
+                *guard
+            };
+            if phase == AttackerPhase::Stop {
+                break;
+            }
+
+            {
+                let (lock, cv) = &*attacker_active_flag;
+                let mut active = lock.lock().unwrap();
+                *active = true;
+                cv.notify_all();
+            }
+
+            while *attacker_phase.0.lock().unwrap() == AttackerPhase::Attacking {
+                let removed_or_moved = if round.is_multiple_of(2) {
+                    fs::rename(&attacker_part, &attacker_moved).is_ok()
+                } else {
+                    fs::remove_file(&attacker_part).is_ok()
+                };
+                if removed_or_moved {
+                    fs::write(&attacker_evil, EVIL_BYTES).unwrap();
+                    fs::set_permissions(&attacker_evil, fs::Permissions::from_mode(0o600)).unwrap();
+                    if fs::rename(&attacker_evil, &attacker_part).is_ok() {
+                        attacker_swaps.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                round = round.wrapping_add(1);
+                thread::yield_now();
+            }
+
+            {
+                let (lock, cv) = &*attacker_active_flag;
+                let mut active = lock.lock().unwrap();
+                *active = false;
+                cv.notify_all();
+            }
+        }
+    });
+
+    for _ in 0..ITERATIONS {
+        drop(fs::remove_file(&part_path));
+        drop(fs::remove_file(&moved_part));
+        drop(fs::remove_file(&evil_stage));
+        private::replace_file(&existing_dest, TRUSTED_OLD).unwrap();
+
+        let transport = QueueTransport::new(vec![Box::new(move |_| {
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::FullContent,
+                total_bytes: Some(VERIFIED_NEW.len() as u64),
+                content_length: Some(VERIFIED_NEW.len() as u64),
+                etag: None,
+                last_modified: None,
+                stream: VecStream::from_slices(&[VERIFIED_NEW]),
+            })
+        })]);
+
+        let phase_for_progress = Arc::clone(&phase_sync);
+        let active_for_progress = Arc::clone(&attacker_active);
+        let mut armed = false;
+        let result = VerifiedDownloader::new(transport)
+            .download_with_progress(&spec, |progress| {
+                if !armed && progress.bytes_written == VERIFIED_NEW.len() as u64 {
+                    armed = true;
+                    {
+                        let (lock, cv) = &*phase_for_progress;
+                        let mut guard = lock.lock().unwrap();
+                        *guard = AttackerPhase::Attacking;
+                        cv.notify_all();
+                    }
+                    // Wait until the attacker thread is actively spinning before entering
+                    // verification and commit.
+                    let (lock, cv) = &*active_for_progress;
+                    let mut active = lock.lock().unwrap();
+                    while !*active {
+                        active = cv.wait(active).unwrap();
+                    }
+                }
+            })
+            .await;
+
+        {
+            let (lock, cv) = &*phase_sync;
+            let mut guard = lock.lock().unwrap();
+            *guard = AttackerPhase::Idle;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*attacker_active;
+            let mut active = lock.lock().unwrap();
+            while *active {
+                active = cv.wait(active).unwrap();
+            }
+        }
+
+        let committed = fs::read(&existing_dest).unwrap();
+        assert_ne!(
+            committed.as_slice(),
+            EVIL_BYTES,
+            "concurrent `.part` swap must never publish unverified bytes"
+        );
+        match result {
+            Ok(outcome) => {
+                assert_eq!(outcome.sha256, expected);
+                assert_eq!(committed.as_slice(), VERIFIED_NEW);
+            }
+            Err(_) => {
+                assert_eq!(committed.as_slice(), TRUSTED_OLD);
+            }
+        }
+    }
+
+    {
+        let (lock, cv) = &*phase_sync;
+        let mut guard = lock.lock().unwrap();
+        *guard = AttackerPhase::Stop;
+        cv.notify_all();
+    }
+    attacker.join().unwrap();
+
+    assert!(
+        swaps_performed.load(Ordering::Relaxed) > 0,
+        "adversarial concurrent thread must perform at least one real `.part` replacement"
+    );
+    for entry in fs::read_dir(&dest_dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with(".tmp-commit-"),
+            "unexpected leftover commit temp file: {name:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn adversarial_ancestor_swap_before_commit_refuses_symlink_and_replaced_directory() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 

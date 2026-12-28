@@ -88,6 +88,11 @@ impl Stat {
         self.0.st_nlink == 2
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn has_zero_links(&self) -> bool {
+        self.0.st_nlink == 0
+    }
+
     pub(crate) const fn is_owned_by(&self, uid: u32) -> bool {
         self.0.st_uid == uid
     }
@@ -98,6 +103,16 @@ impl Stat {
 
     pub(crate) const fn is_writable_by_others(&self) -> bool {
         (self.0.st_mode & 0o002) != 0
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn same_mode_bits(&self, other: &Self) -> bool {
+        (self.0.st_mode & 0o777) == (other.0.st_mode & 0o777)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn same_size(&self, other: &Self) -> bool {
+        self.0.st_size == other.0.st_size
     }
 
     pub(crate) const fn same_inode(&self, other: &Self) -> bool {
@@ -423,8 +438,13 @@ pub(crate) fn replace_private_file_at(
 ///
 /// Re-verifies ownership, private mode, single-link count, and exact `(dev, ino)` binding between
 /// `file` and `staged_name` inside `parent_dir` before publishing, and refuses symlink or
-/// non-regular targets. On Linux, materializes a secret hard link directly from `/proc/self/fd`
-/// so the committed inode is bound by the kernel to `file` even against concurrent name swaps.
+/// non-regular targets. Publication always materializes a secret kernel-bound directory entry
+/// directly from `file` rather than renaming the predictable `staged_name`:
+/// - On Linux, materializes a hard link from `/proc/self/fd` via `linkat(2)`.
+/// - On macOS, materializes a copy-on-write clone from `file` via `fclonefileat(2)`.
+/// - Whenever an inode-bound publication primitive is unavailable on the host filesystem or OS,
+///   fails closed with [`ErrorKind::Unsupported`] rather than falling back to name-based
+///   `renameat(2)` on `staged_name`.
 pub(crate) fn commit_verified_file_in_dir(
     parent_dir: &File,
     file: File,
@@ -433,51 +453,74 @@ pub(crate) fn commit_verified_file_in_dir(
     staged_path: &Path,
     target_path: &Path,
 ) -> io::Result<()> {
-    let outcome = commit_verified_file_inner(
+    let request = CommitRequest {
         parent_dir,
-        &file,
+        file: &file,
         staged_name,
         target_name,
         staged_path,
         target_path,
+    };
+    let outcome = commit_verified_file_with_hooks(
+        &request,
+        #[cfg(target_os = "linux")]
+        "/proc/self/fd",
+        &mut NoopCommitHooks,
     );
     drop(file.unlock());
     drop(file);
     outcome
 }
 
-struct CommitNames<'a> {
+struct CommitRequest<'a> {
+    parent_dir: &'a File,
+    file: &'a File,
+    staged_name: &'a OsStr,
+    target_name: &'a OsStr,
+    staged_path: &'a Path,
+    target_path: &'a Path,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct CommitContext<'a> {
+    parent_dir: BorrowedFd<'a>,
+    file: BorrowedFd<'a>,
+    file_stat: &'a Stat,
+    user: u32,
     staged_name: &'a CStr,
     target_name: &'a CStr,
     staged_path: &'a Path,
     target_path: &'a Path,
 }
 
-fn commit_verified_file_inner(
-    parent_dir: &File,
-    file: &File,
-    staged_name: &OsStr,
-    target_name: &OsStr,
-    staged_path: &Path,
-    target_path: &Path,
+trait CommitBoundaryHooks {
+    fn before_materialize(&mut self) {}
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn before_unlink_staged(&mut self) {}
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn before_rename_bound(&mut self) {}
+}
+
+struct NoopCommitHooks;
+
+impl CommitBoundaryHooks for NoopCommitHooks {}
+
+fn commit_verified_file_with_hooks(
+    request: &CommitRequest<'_>,
+    #[cfg(target_os = "linux")] proc_fd_dir: &str,
+    hooks: &mut impl CommitBoundaryHooks,
 ) -> io::Result<()> {
-    if staged_name == target_name {
+    if request.staged_name == request.target_name {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "staged and target file names must differ",
         ));
     }
-    let c_staged = single_component_cstr(staged_name)?;
-    let c_target = single_component_cstr(target_name)?;
-    let names = CommitNames {
-        staged_name: &c_staged,
-        target_name: &c_target,
-        staged_path,
-        target_path,
-    };
+    let c_staged = single_component_cstr(request.staged_name)?;
+    let c_target = single_component_cstr(request.target_name)?;
     let user = effective_user_id();
 
-    let parent_stat = fstat_fd(parent_dir.as_fd())?;
+    let parent_stat = fstat_fd(request.parent_dir.as_fd())?;
     if !parent_stat.is_dir() {
         return Err(io::Error::new(
             ErrorKind::NotADirectory,
@@ -497,46 +540,40 @@ fn commit_verified_file_inner(
         ));
     }
 
-    file.sync_all()?;
+    request.file.sync_all()?;
 
-    let file_stat = fstat_fd(file.as_fd())?;
+    let file_stat = fstat_fd(request.file.as_fd())?;
     verify_opened_file_stat(&file_stat, user)?;
     verify_staged_entry_matches(
-        parent_dir.as_fd(),
-        names.staged_name,
+        request.parent_dir.as_fd(),
+        &c_staged,
         &file_stat,
-        names.staged_path,
+        request.staged_path,
     )?;
-    verify_target_slot_at(parent_dir.as_fd(), names.target_name, names.target_path)?;
+    verify_target_slot_at(request.parent_dir.as_fd(), &c_target, request.target_path)?;
+
+    hooks.before_materialize();
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let ctx = CommitContext {
+        parent_dir: request.parent_dir.as_fd(),
+        file: request.file.as_fd(),
+        file_stat: &file_stat,
+        user,
+        staged_name: &c_staged,
+        target_name: &c_target,
+        staged_path: request.staged_path,
+        target_path: request.target_path,
+    };
 
     #[cfg(target_os = "linux")]
-    {
-        if !publish_bound_linux(parent_dir.as_fd(), file.as_fd(), &file_stat, &names)? {
-            publish_via_renameat(parent_dir.as_fd(), file.as_fd(), user, &names)?;
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    publish_via_renameat(parent_dir.as_fd(), file.as_fd(), user, &names)?;
+    publish_bound_linux(&ctx, proc_fd_dir, hooks)?;
+    #[cfg(target_os = "macos")]
+    publish_bound_macos(&ctx, hooks)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    publish_bound_unsupported()?;
 
-    parent_dir.sync_all()
-}
-
-fn publish_via_renameat(
-    parent_dir: BorrowedFd<'_>,
-    file: BorrowedFd<'_>,
-    user: u32,
-    names: &CommitNames<'_>,
-) -> io::Result<()> {
-    let recheck_stat = fstat_fd(file)?;
-    verify_opened_file_stat(&recheck_stat, user)?;
-    verify_staged_entry_matches(
-        parent_dir,
-        names.staged_name,
-        &recheck_stat,
-        names.staged_path,
-    )?;
-    verify_target_slot_at(parent_dir, names.target_name, names.target_path)?;
-    renameat_cstr(parent_dir, names.staged_name, names.target_name)
+    request.parent_dir.sync_all()
 }
 
 fn verify_opened_file_stat(stat: &Stat, expected_uid: u32) -> io::Result<()> {
@@ -622,30 +659,54 @@ fn verify_target_slot_at(
 }
 
 #[cfg(target_os = "linux")]
+fn map_linux_linkat_failure(error: io::Error, proc_fd_dir: &str) -> io::Error {
+    match error.raw_os_error() {
+        Some(
+            libc::EPERM
+            | libc::EACCES
+            | libc::EOPNOTSUPP
+            | libc::ENOSYS
+            | libc::EXDEV
+            | libc::EMLINK,
+        ) => io::Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "inode-bound atomic commit requires hard-link support via {proc_fd_dir}: {error}"
+            ),
+        ),
+        Some(libc::ENOENT) if !Path::new(proc_fd_dir).exists() => io::Error::new(
+            ErrorKind::Unsupported,
+            format!("inode-bound atomic commit requires {proc_fd_dir}: {error}"),
+        ),
+        _ => error,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn publish_bound_linux(
-    parent_dir: BorrowedFd<'_>,
-    file: BorrowedFd<'_>,
-    file_stat: &Stat,
-    names: &CommitNames<'_>,
-) -> io::Result<bool> {
-    let proc_path = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|_| {
-        io::Error::new(
-            ErrorKind::InvalidInput,
-            "descriptor path contains a null byte",
-        )
-    })?;
+    ctx: &CommitContext<'_>,
+    proc_fd_dir: &str,
+    hooks: &mut impl CommitBoundaryHooks,
+) -> io::Result<()> {
+    let proc_path =
+        CString::new(format!("{proc_fd_dir}/{}", ctx.file.as_raw_fd())).map_err(|_| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                "descriptor path contains a null byte",
+            )
+        })?;
 
     let mut temp_name = None;
     for _ in 0..MAX_TEMP_NAME_ATTEMPTS {
         let candidate = random_temp_cstr(".tmp-commit-")?;
         let result = retry_eintr(|| {
-            // SAFETY: `proc_path` and `candidate` are live NUL-terminated CStrs, `parent_dir` is
-            // an open directory fd, and `file` remains open across the call.
+            // SAFETY: `proc_path` and `candidate` are live NUL-terminated CStrs, `ctx.parent_dir`
+            // is an open directory fd, and `ctx.file` remains open across the call.
             unsafe {
                 libc::linkat(
                     libc::AT_FDCWD,
                     proc_path.as_ptr(),
-                    parent_dir.as_raw_fd(),
+                    ctx.parent_dir.as_raw_fd(),
                     candidate.as_ptr(),
                     libc::AT_SYMLINK_FOLLOW,
                 )
@@ -656,61 +717,191 @@ fn publish_bound_linux(
             break;
         }
         let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EEXIST) => {}
-            Some(
-                libc::EPERM
-                | libc::EACCES
-                | libc::EOPNOTSUPP
-                | libc::ENOSYS
-                | libc::EXDEV
-                | libc::EMLINK,
-            ) => return Ok(false),
-            Some(libc::ENOENT) if !Path::new("/proc/self/fd").exists() => return Ok(false),
-            _ => return Err(error),
+        if error.raw_os_error() == Some(libc::EEXIST) {
+            continue;
         }
+        return Err(map_linux_linkat_failure(error, proc_fd_dir));
     }
 
     let Some(bound_name) = temp_name else {
-        return Ok(false);
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to allocate unique inode-bound commit filename",
+        ));
     };
 
     let published = (|| -> io::Result<()> {
-        if !fstat_fd(file)?.has_two_links() {
+        let post_link_stat = fstat_fd(ctx.file)?;
+        if !post_link_stat.is_regular_file()
+            || !post_link_stat.is_owned_by(ctx.user)
+            || post_link_stat.is_accessible_by_others()
+            || !post_link_stat.same_inode(ctx.file_stat)
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "verified staging handle metadata changed unexpectedly before commit",
+            ));
+        }
+        if !post_link_stat.has_two_links() {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "verified staging handle link count changed unexpectedly before commit",
             ));
         }
-        let staged_stat = fstatat_nofollow_cstr(parent_dir, names.staged_name)?;
+        let staged_stat = fstatat_nofollow_cstr(ctx.parent_dir, ctx.staged_name)?;
         if staged_stat.is_symlink() {
-            return Err(symlink_refused(names.staged_path));
+            return Err(symlink_refused(ctx.staged_path));
         }
-        if !staged_stat.same_inode(file_stat) {
+        if !staged_stat.same_inode(ctx.file_stat) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "staged file entry was replaced before commit",
             ));
         }
-        verify_target_slot_at(parent_dir, names.target_name, names.target_path)?;
+        verify_target_slot_at(ctx.parent_dir, ctx.target_name, ctx.target_path)?;
+
+        hooks.before_unlink_staged();
 
         // Remove the predictable `.part` entry first while keeping the secret kernel-bound link
         // alive, then assert `nlink == 1` to prove no other alias (including a concurrent move of
         // `.part`) survives before atomically installing `target_name`.
-        unlinkat_cstr(parent_dir, names.staged_name)?;
-        if !fstat_fd(file)?.has_single_link() {
+        unlinkat_cstr(ctx.parent_dir, ctx.staged_name)?;
+        if !fstat_fd(ctx.file)?.has_single_link() {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "verified staging handle retained an unexpected alias before commit",
             ));
         }
-        verify_target_slot_at(parent_dir, names.target_name, names.target_path)?;
-        renameat_cstr(parent_dir, &bound_name, names.target_name)
+        verify_target_slot_at(ctx.parent_dir, ctx.target_name, ctx.target_path)?;
+
+        hooks.before_rename_bound();
+
+        renameat_cstr(ctx.parent_dir, &bound_name, ctx.target_name)
     })();
 
     if published.is_err() {
-        drop(unlinkat_cstr(parent_dir, &bound_name));
+        drop(unlinkat_cstr(ctx.parent_dir, &bound_name));
     }
-    published?;
-    Ok(true)
+    published
 }
+
+#[cfg(target_os = "macos")]
+fn map_macos_clone_failure(error: io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(
+            libc::ENOTSUP
+            | libc::EOPNOTSUPP
+            | libc::ENOSYS
+            | libc::EXDEV
+            | libc::EPERM
+            | libc::EACCES,
+        ) => io::Error::new(
+            ErrorKind::Unsupported,
+            format!("inode-bound atomic commit requires APFS fclonefileat support: {error}"),
+        ),
+        _ => error,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn publish_bound_macos(
+    ctx: &CommitContext<'_>,
+    hooks: &mut impl CommitBoundaryHooks,
+) -> io::Result<()> {
+    let mut temp_name = None;
+    for _ in 0..MAX_TEMP_NAME_ATTEMPTS {
+        let candidate = random_temp_cstr(".tmp-commit-")?;
+        let result = retry_eintr(|| {
+            // SAFETY: `ctx.file` is an open regular file descriptor, `ctx.parent_dir` is an open
+            // directory descriptor, `candidate` is a live single-component NUL-terminated CStr,
+            // and `flags == 0` atomically creates a copy-on-write clone directly from `ctx.file`'s
+            // vnode without overwriting existing entries.
+            unsafe {
+                libc::fclonefileat(
+                    ctx.file.as_raw_fd(),
+                    ctx.parent_dir.as_raw_fd(),
+                    candidate.as_ptr(),
+                    0,
+                )
+            }
+        });
+        if result == 0 {
+            temp_name = Some(candidate);
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EEXIST) {
+            continue;
+        }
+        return Err(map_macos_clone_failure(error));
+    }
+
+    let Some(bound_name) = temp_name else {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to allocate unique inode-bound commit filename",
+        ));
+    };
+
+    let published = (|| -> io::Result<()> {
+        let bound_stat = fstatat_nofollow_cstr(ctx.parent_dir, &bound_name)?;
+        verify_opened_file_stat(&bound_stat, ctx.user)?;
+        if !bound_stat.same_mode_bits(ctx.file_stat) || !bound_stat.same_size(ctx.file_stat) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "cloned commit entry metadata does not match verified staging handle",
+            ));
+        }
+
+        let post_clone_stat = fstat_fd(ctx.file)?;
+        verify_opened_file_stat(&post_clone_stat, ctx.user)?;
+        if !post_clone_stat.same_inode(ctx.file_stat) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "verified staging handle inode changed before commit",
+            ));
+        }
+
+        verify_staged_entry_matches(
+            ctx.parent_dir,
+            ctx.staged_name,
+            ctx.file_stat,
+            ctx.staged_path,
+        )?;
+        verify_target_slot_at(ctx.parent_dir, ctx.target_name, ctx.target_path)?;
+
+        hooks.before_unlink_staged();
+
+        // Remove the predictable `.part` entry first while keeping the secret kernel-cloned entry
+        // alive, then assert `nlink == 0` on `ctx.file` to prove no other alias (including a
+        // concurrent move of `.part`) survives before atomically installing `target_name`.
+        unlinkat_cstr(ctx.parent_dir, ctx.staged_name)?;
+        if !fstat_fd(ctx.file)?.has_zero_links() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "verified staging handle retained an unexpected alias before commit",
+            ));
+        }
+        verify_target_slot_at(ctx.parent_dir, ctx.target_name, ctx.target_path)?;
+
+        hooks.before_rename_bound();
+
+        renameat_cstr(ctx.parent_dir, &bound_name, ctx.target_name)
+    })();
+
+    if published.is_err() {
+        drop(unlinkat_cstr(ctx.parent_dir, &bound_name));
+    }
+    published
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn publish_bound_unsupported() -> io::Result<()> {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "inode-bound atomic commit is not supported on this Unix platform",
+    ))
+}
+
+#[cfg(test)]
+mod tests;

@@ -163,9 +163,10 @@ fn publish_if_absent(
 ///
 /// On Unix, commit runs strictly through the stable directory handle in `parent`: it re-verifies
 /// ownership, private mode, single-link count, and exact `(dev, ino)` identity between `file` and
-/// `staged_path`'s directory entry inside `parent`, binds the source inode to `file` (via
-/// `/proc/self/fd` `linkat` on Linux and `renameat` on Unix), and syncs `parent`'s descriptor
-/// before releasing the lock and closing `file`.
+/// `staged_path`'s directory entry inside `parent`, binds publication directly to the open `file`
+/// inode (via `/proc/self/fd` `linkat(2)` on Linux and `fclonefileat(2)` on macOS, failing closed
+/// with `Unsupported` when unavailable instead of renaming `staged_path` by name), and syncs
+/// `parent`'s descriptor before releasing the lock and closing `file`.
 ///
 /// On Windows, every directory component of `parent`, as well as `staged_path` and `target`, is
 /// checked for symlinks and `FILE_ATTRIBUTE_REPARSE_POINT` (junctions / mount points) before and
