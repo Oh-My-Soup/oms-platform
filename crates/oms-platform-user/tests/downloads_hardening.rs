@@ -1049,20 +1049,24 @@ async fn concurrent_parent_writer_replacing_part_during_commit_never_publishes_u
             }
         }
 
-        let committed = fs::read(&existing_dest).unwrap();
-        assert_ne!(
-            committed.as_slice(),
-            EVIL_BYTES,
-            "concurrent `.part` swap must never publish unverified bytes"
-        );
         match result {
             Ok(outcome) => {
                 assert_eq!(outcome.sha256, expected);
-                assert_eq!(committed.as_slice(), VERIFIED_NEW);
+                assert_eq!(fs::read(&existing_dest).unwrap().as_slice(), VERIFIED_NEW);
             }
-            Err(_) => {
-                assert_eq!(committed.as_slice(), TRUSTED_OLD);
-            }
+            Err(_) => match fs::read(&existing_dest) {
+                Ok(committed) => {
+                    assert_ne!(
+                        committed.as_slice(),
+                        EVIL_BYTES,
+                        "concurrent `.part` swap must never publish unverified bytes"
+                    );
+                    assert_eq!(committed.as_slice(), TRUSTED_OLD);
+                }
+                Err(read_err) => {
+                    assert_eq!(read_err.kind(), std::io::ErrorKind::NotFound);
+                }
+            },
         }
     }
 
@@ -1081,7 +1085,269 @@ async fn concurrent_parent_writer_replacing_part_during_commit_never_publishes_u
     for entry in fs::read_dir(&dest_dir).unwrap() {
         let name = entry.unwrap().file_name();
         assert!(
-            !name.to_string_lossy().starts_with(".tmp-commit-"),
+            !name.to_string_lossy().starts_with(".tmp-"),
+            "unexpected leftover commit temp file: {name:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_parent_writer_enumerating_directory_and_racing_target_never_publishes_unverified_bytes()
+ {
+    use std::{
+        fs::OpenOptions,
+        io::{ErrorKind, Write as _},
+        os::unix::fs::PermissionsExt as _,
+        sync::{
+            Condvar,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
+    const ITERATIONS: usize = 48;
+    const TRUSTED_OLD: &[u8] = b"existing-trusted-version";
+    const VERIFIED_NEW: &[u8] = b"verified-directory-wide-race-payload-0123456789";
+    const EVIL_BYTES: &[u8] = b"EVIL-DIRECTORY-ENUMERATION-BYTES";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AttackerMode {
+        Idle,
+        AttackFresh,
+        AttackOverwrite,
+        Stop,
+    }
+
+    let root = TempDir::new().unwrap();
+    let dest_dir = trusted_dest_dir(&root);
+    let target_name = "enumerated-commit.bin";
+    let target_path = dest_dir.join(target_name);
+    let expected = sha256_of(VERIFIED_NEW);
+    let spec = DownloadSpec::new(
+        "https://downloads.example.invalid/enumerated-commit.bin",
+        &dest_dir,
+        target_name,
+        expected,
+        1024,
+    );
+    let moved_dir = root.path().join("moved-entries");
+    fs::create_dir(&moved_dir).unwrap();
+    let evil_stage = root.path().join("evil-dir-stage");
+
+    let mode_sync = Arc::new((Mutex::new(AttackerMode::Idle), Condvar::new()));
+    let attacker_active = Arc::new((Mutex::new(false), Condvar::new()));
+    let swaps_performed = Arc::new(AtomicUsize::new(0));
+    let observed_commit_temps = Arc::new(AtomicUsize::new(0));
+    let target_gap_wins = Arc::new(AtomicUsize::new(0));
+
+    let attacker_mode = Arc::clone(&mode_sync);
+    let attacker_active_flag = Arc::clone(&attacker_active);
+    let attacker_swaps = Arc::clone(&swaps_performed);
+    let attacker_commit_temps = Arc::clone(&observed_commit_temps);
+    let attacker_gap_wins = Arc::clone(&target_gap_wins);
+    let attacker_dest_dir = dest_dir.clone();
+    let attacker_target = target_path.clone();
+    let attacker_moved_dir = moved_dir.clone();
+    let attacker_evil = evil_stage.clone();
+
+    let attacker = thread::spawn(move || {
+        let mut round = 0_usize;
+        loop {
+            let mode = {
+                let (lock, cv) = &*attacker_mode;
+                let mut guard = lock.lock().unwrap();
+                while *guard == AttackerMode::Idle {
+                    guard = cv.wait(guard).unwrap();
+                }
+                *guard
+            };
+            if mode == AttackerMode::Stop {
+                break;
+            }
+
+            {
+                let (lock, cv) = &*attacker_active_flag;
+                let mut active = lock.lock().unwrap();
+                *active = true;
+                cv.notify_all();
+            }
+
+            while {
+                let current = *attacker_mode.0.lock().unwrap();
+                current == AttackerMode::AttackFresh || current == AttackerMode::AttackOverwrite
+            } {
+                let current_mode = *attacker_mode.0.lock().unwrap();
+                if let Ok(entries) = fs::read_dir(&attacker_dest_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let lossy = name.to_string_lossy();
+                        if lossy.starts_with(".tmp-commit-") {
+                            attacker_commit_temps.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if lossy == target_name {
+                            continue;
+                        }
+                        let entry_path = entry.path();
+                        let moved_path = attacker_moved_dir.join(format!("moved-{round}"));
+                        let removed_or_moved = if round.is_multiple_of(2) {
+                            fs::rename(&entry_path, &moved_path).is_ok()
+                        } else {
+                            fs::remove_file(&entry_path).is_ok()
+                        };
+                        if removed_or_moved {
+                            fs::write(&attacker_evil, EVIL_BYTES).unwrap();
+                            fs::set_permissions(&attacker_evil, fs::Permissions::from_mode(0o600))
+                                .unwrap();
+                            if fs::rename(&attacker_evil, &entry_path).is_ok() {
+                                attacker_swaps.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        round = round.wrapping_add(1);
+                    }
+                }
+
+                // On overwrite rounds, also attempt an exclusive create at `target_name` to race
+                // any gap between `unlinkat(target_name)` and direct `linkat`/`fclonefileat`.
+                if current_mode == AttackerMode::AttackOverwrite
+                    && let Ok(mut planted) = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&attacker_target)
+                {
+                    drop(planted.write_all(EVIL_BYTES));
+                    drop(planted.set_permissions(fs::Permissions::from_mode(0o600)));
+                    attacker_gap_wins.fetch_add(1, Ordering::Relaxed);
+                }
+
+                thread::yield_now();
+            }
+
+            {
+                let (lock, cv) = &*attacker_active_flag;
+                let mut active = lock.lock().unwrap();
+                *active = false;
+                cv.notify_all();
+            }
+        }
+    });
+
+    for iteration in 0..ITERATIONS {
+        for entry in fs::read_dir(&dest_dir).unwrap() {
+            drop(fs::remove_file(entry.unwrap().path()));
+        }
+        drop(fs::remove_file(&evil_stage));
+
+        let overwrite_round = iteration.is_multiple_of(2);
+        if overwrite_round {
+            private::replace_file(&target_path, TRUSTED_OLD).unwrap();
+        }
+        let gap_wins_before = target_gap_wins.load(Ordering::Relaxed);
+
+        let transport = QueueTransport::new(vec![Box::new(move |_| {
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::FullContent,
+                total_bytes: Some(VERIFIED_NEW.len() as u64),
+                content_length: Some(VERIFIED_NEW.len() as u64),
+                etag: None,
+                last_modified: None,
+                stream: VecStream::from_slices(&[VERIFIED_NEW]),
+            })
+        })]);
+
+        let mode_for_progress = Arc::clone(&mode_sync);
+        let active_for_progress = Arc::clone(&attacker_active);
+        let attack_mode = if overwrite_round {
+            AttackerMode::AttackOverwrite
+        } else {
+            AttackerMode::AttackFresh
+        };
+        let mut armed = false;
+        let result = VerifiedDownloader::new(transport)
+            .download_with_progress(&spec, |progress| {
+                if !armed && progress.bytes_written == VERIFIED_NEW.len() as u64 {
+                    armed = true;
+                    {
+                        let (lock, cv) = &*mode_for_progress;
+                        let mut guard = lock.lock().unwrap();
+                        *guard = attack_mode;
+                        cv.notify_all();
+                    }
+                    let (lock, cv) = &*active_for_progress;
+                    let mut active = lock.lock().unwrap();
+                    while !*active {
+                        active = cv.wait(active).unwrap();
+                    }
+                }
+            })
+            .await;
+
+        {
+            let (lock, cv) = &*mode_sync;
+            let mut guard = lock.lock().unwrap();
+            *guard = AttackerMode::Idle;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*attacker_active;
+            let mut active = lock.lock().unwrap();
+            while *active {
+                active = cv.wait(active).unwrap();
+            }
+        }
+
+        let attacker_won_target_gap = target_gap_wins.load(Ordering::Relaxed) > gap_wins_before;
+        match result {
+            Ok(outcome) => {
+                assert!(
+                    !attacker_won_target_gap,
+                    "commit must fail closed if a concurrent writer created target in the gap"
+                );
+                assert_eq!(outcome.sha256, expected);
+                assert_eq!(fs::read(&target_path).unwrap().as_slice(), VERIFIED_NEW);
+            }
+            Err(_) => {
+                if !attacker_won_target_gap {
+                    match fs::read(&target_path) {
+                        Ok(bytes) => {
+                            assert_ne!(
+                                bytes.as_slice(),
+                                EVIL_BYTES,
+                                "commit must never publish attacker bytes from replaced staging entries"
+                            );
+                            assert!(overwrite_round);
+                            assert_eq!(bytes.as_slice(), TRUSTED_OLD);
+                        }
+                        Err(read_err) => {
+                            assert_eq!(read_err.kind(), ErrorKind::NotFound);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        let (lock, cv) = &*mode_sync;
+        let mut guard = lock.lock().unwrap();
+        *guard = AttackerMode::Stop;
+        cv.notify_all();
+    }
+    attacker.join().unwrap();
+
+    assert_eq!(
+        observed_commit_temps.load(Ordering::Relaxed),
+        0,
+        "direct inode-bound commit must never create any `.tmp-commit-*` file"
+    );
+    assert!(
+        swaps_performed.load(Ordering::Relaxed) > 0,
+        "directory-enumerating attacker must perform real replacements"
+    );
+    for entry in fs::read_dir(&dest_dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with(".tmp-"),
             "unexpected leftover commit temp file: {name:?}"
         );
     }

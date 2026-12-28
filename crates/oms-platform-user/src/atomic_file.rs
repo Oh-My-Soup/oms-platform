@@ -156,17 +156,28 @@ fn publish_if_absent(
     }
 }
 
-/// Flushes a verified, privately staged file and atomically replaces `target` with it.
+/// Flushes a verified, privately staged file and commits it into `target`.
 ///
 /// The caller must already have written and verified the contents of `file` at `staged_path` and
 /// applied any target permissions on the open handle.
 ///
 /// On Unix, commit runs strictly through the stable directory handle in `parent`: it re-verifies
 /// ownership, private mode, single-link count, and exact `(dev, ino)` identity between `file` and
-/// `staged_path`'s directory entry inside `parent`, binds publication directly to the open `file`
-/// inode (via `/proc/self/fd` `linkat(2)` on Linux and `fclonefileat(2)` on macOS, failing closed
-/// with `Unsupported` when unavailable instead of renaming `staged_path` by name), and syncs
-/// `parent`'s descriptor before releasing the lock and closing `file`.
+/// `staged_path`'s directory entry inside `parent`, then publishes directly from the open `file`
+/// inode straight into `target` with no intermediate temporary commit file and no name-based
+/// `renameat(2)`:
+/// - On Linux, directly links `/proc/self/fd/<fd>` to `target` via `linkat(2)`.
+/// - On macOS, directly clones `file`'s vnode to `target` via `fclonefileat(2)`.
+/// - Because neither Linux nor macOS provides an unprivileged fd-bound overwrite syscall, when
+///   `target` already exists (`EEXIST`), commit re-verifies `file`, `staged_path`, and that
+///   `target` is a regular non-symlink file, unlinks `target`, and immediately invokes the direct
+///   inode-bound `linkat(2)` / `fclonefileat(2)` into `target` — failing closed (`AlreadyExists`)
+///   if a concurrent writer recreates `target` in between. Using a direct fd-bound primitive
+///   instead of `renameat(2)` from a temporary filename eliminates the parent-writer TOCTOU race
+///   where an enumerated temp source could be swapped for unverified bytes prior to rename.
+/// - Whenever an inode-bound publication primitive is unavailable on the host filesystem or OS,
+///   commit fails closed with `ErrorKind::Unsupported`.
+/// - Finally syncs `parent`'s descriptor before releasing the lock and closing `file`.
 ///
 /// On Windows, every directory component of `parent`, as well as `staged_path` and `target`, is
 /// checked for symlinks and `FILE_ATTRIBUTE_REPARSE_POINT` (junctions / mount points) before and
