@@ -23,7 +23,7 @@ use self::unix as system;
 use self::windows as system;
 #[cfg(windows)]
 pub use self::windows::OwnerOnlyDescriptor;
-use crate::atomic_file::{self, refuse_link};
+use crate::atomic_file;
 
 /// Creates `dir` as a private directory, unless it exists.
 ///
@@ -45,11 +45,11 @@ pub fn create_dir_all(dir: &Path) -> io::Result<()> {
 }
 
 fn check_real_dir(dir: &Path) -> io::Result<()> {
-    let file_type = fs::symlink_metadata(dir)?.file_type();
-    if file_type.is_symlink() {
-        return refuse_link(dir);
+    let meta = fs::symlink_metadata(dir)?;
+    if atomic_file::is_link_or_reparse_point(&meta) {
+        return Err(atomic_file::symlink_refused(dir));
     }
-    if !file_type.is_dir() {
+    if !meta.file_type().is_dir() {
         return Err(io::Error::new(
             ErrorKind::NotADirectory,
             format!("`{}` is not a directory", dir.display()),
@@ -75,6 +75,7 @@ pub fn create_new_file(path: &Path) -> io::Result<File> {
 
 /// Creates a private file and opens it for reading and writing. Fails if the path exists, also as a
 /// symlink.
+#[cfg(not(unix))]
 pub(crate) fn create_new_read_write_file(path: &Path) -> io::Result<File> {
     system::create_new_read_write_file(path)
 }

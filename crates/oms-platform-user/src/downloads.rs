@@ -21,23 +21,19 @@
 
 #![forbid(unsafe_code)]
 
+mod commit;
+mod sidecar;
 mod staging;
 mod types;
+mod verify;
 
 use std::{
     fs::File,
     future::Future,
     io::{Seek as _, SeekFrom, Write as _},
-    path::Path,
     time::{Duration, Instant},
 };
 
-use self::staging::{
-    StagingValidators, ValidatorMetaState, VerifiedTargets, cleanup_staging_files,
-    commit_verified_staging, hash_open_file_bounded, open_or_create_staging_file,
-    prepare_verified_targets, read_validator_meta, remove_validator_meta, reset_staging_to_zero,
-    verify_existing_destination_digest, write_validator_meta,
-};
 pub use self::types::{
     DEFAULT_CHUNK_TIMEOUT, DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_OVERALL_TIMEOUT, DownloadBoxFuture,
     DownloadCancellationToken, DownloadChunkStream, DownloadError, DownloadFileMode,
@@ -45,6 +41,15 @@ pub use self::types::{
     DownloadSpec, DownloadStreamResponse, DownloadStreamStatus, DownloadTransportError,
     DownloadTransportPort, MAX_ALLOWED_RESTARTS, MAX_ALLOWED_RETRIES, SHA256_DIGEST_LEN,
     Sha256Digest,
+};
+use self::{
+    commit::{cleanup_staging_files, commit_verified_staging, open_or_create_staging_file},
+    sidecar::{
+        ValidatorMetaState, read_validator_meta, remove_validator_meta, reset_staging_to_zero,
+        write_validator_meta,
+    },
+    staging::{StagingValidators, VerifiedTargets, prepare_verified_targets},
+    verify::{hash_open_file_bounded, verify_existing_destination_digest},
 };
 
 /// Maximum consecutive zero-byte chunks tolerated before treating a stream as stalled.
@@ -98,7 +103,7 @@ impl<T: DownloadTransportPort> VerifiedDownloader<T> {
         let targets = prepare_verified_targets(&spec.destination_dir, &spec.relative_path)?;
         if spec.skip_if_verified
             && let Some(bytes_total) = verify_existing_destination_digest(
-                &targets.destination_path,
+                &targets,
                 &spec.expected_sha256,
                 spec.max_bytes,
                 spec.file_mode,
@@ -116,21 +121,21 @@ impl<T: DownloadTransportPort> VerifiedDownloader<T> {
             });
         }
 
-        let mut staged = open_or_create_staging_file(&targets.part_path, spec.max_bytes)?;
+        let mut staged = open_or_create_staging_file(&targets, spec.max_bytes)?;
         let initial_existing_len = staged.existing_len;
         let mut validators = if initial_existing_len > 0 {
-            match read_validator_meta(&targets.meta_path)? {
+            match read_validator_meta(&targets)? {
                 ValidatorMetaState::Present(parsed) => parsed,
                 ValidatorMetaState::Absent => StagingValidators::default(),
                 ValidatorMetaState::Corrupt => {
                     // Fail closed on corrupt validator metadata: discard untrusted prefix.
-                    reset_staging_to_zero(&mut staged.file, &targets.meta_path)?;
+                    reset_staging_to_zero(&mut staged.file, &targets)?;
                     staged.existing_len = 0;
                     StagingValidators::default()
                 }
             }
         } else {
-            remove_validator_meta(&targets.meta_path)?;
+            remove_validator_meta(&targets)?;
             StagingValidators::default()
         };
 
@@ -542,7 +547,7 @@ fn trigger_full_restart(
             max_restarts: spec.retry_policy.max_restarts,
         });
     }
-    reset_staging_to_zero(part_file, &targets.meta_path)?;
+    reset_staging_to_zero(part_file, targets)?;
     *validators = StagingValidators::default();
     state.current_len = 0;
     state.resumed_offset = None;
@@ -569,7 +574,7 @@ fn reconcile_response_status(
                 trigger_full_restart(spec, targets, part_file, validators, state)?;
             }
             *validators = response_validators;
-            persist_validators(&targets.meta_path, validators)?;
+            persist_validators(targets, validators)?;
             Ok(StatusAction::Proceed)
         }
         DownloadStreamStatus::PartialContent { offset } => {
@@ -582,14 +587,14 @@ fn reconcile_response_status(
                     });
                 }
                 *validators = response_validators;
-                persist_validators(&targets.meta_path, validators)?;
+                persist_validators(targets, validators)?;
                 return Ok(StatusAction::Proceed);
             }
 
             if offset == 0 {
                 trigger_full_restart(spec, targets, part_file, validators, state)?;
                 *validators = response_validators;
-                persist_validators(&targets.meta_path, validators)?;
+                persist_validators(targets, validators)?;
                 return Ok(StatusAction::Proceed);
             }
 
@@ -607,9 +612,8 @@ fn reconcile_response_status(
             if state.resumed_offset.is_none() {
                 state.resumed_offset = Some(state.current_len);
             }
-            if validators.is_empty() && !response_validators.is_empty() {
-                *validators = response_validators;
-                persist_validators(&targets.meta_path, validators)?;
+            if validators.merge_missing(&response_validators) {
+                persist_validators(targets, validators)?;
             }
             part_file
                 .seek(SeekFrom::Start(state.current_len))
@@ -623,13 +627,13 @@ fn reconcile_response_status(
 }
 
 fn persist_validators(
-    meta_path: &Path,
+    targets: &VerifiedTargets,
     validators: &StagingValidators,
 ) -> Result<(), DownloadError> {
     if validators.is_empty() {
-        remove_validator_meta(meta_path)
+        remove_validator_meta(targets)
     } else {
-        write_validator_meta(meta_path, validators)
+        write_validator_meta(targets, validators)
     }
 }
 

@@ -503,3 +503,630 @@ async fn concurrent_downloads_for_same_target_never_corrupt_committed_destinatio
     assert_eq!(fs::read(dest_dir.join("raced.bin")).unwrap(), payload);
     assert!(!spec.part_path().unwrap().exists());
 }
+
+enum FailOnceChunk {
+    Bytes(Vec<u8>),
+    Error(DownloadTransportError),
+}
+
+struct FailOnceStream(VecDeque<FailOnceChunk>);
+
+impl FailOnceStream {
+    fn from_items(items: Vec<FailOnceChunk>) -> Box<dyn DownloadChunkStream> {
+        Box::new(Self(VecDeque::from(items)))
+    }
+}
+
+impl DownloadChunkStream for FailOnceStream {
+    fn next_chunk(
+        &mut self,
+    ) -> DownloadBoxFuture<'_, Result<Option<Vec<u8>>, DownloadTransportError>> {
+        let next = self.0.pop_front();
+        Box::pin(async move {
+            match next {
+                None => Ok(None),
+                Some(FailOnceChunk::Bytes(bytes)) => Ok(Some(bytes)),
+                Some(FailOnceChunk::Error(error)) => Err(error),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn omitted_validators_on_206_resume_continue_without_restart_and_sha256_still_gates_commit() {
+    let root = TempDir::new().unwrap();
+    let dest_dir = trusted_dest_dir(&root);
+    let payload = b"chunk-one-012345::chunk-two-6789ab::chunk-three-cdef";
+    let split1 = 18_usize;
+    let split2 = 36_usize;
+    let expected = sha256_of(payload);
+
+    // 1. Multiple interruptions where 206 omits both ETag and Last-Modified (or one of them)
+    //    must resume cleanly with max_restarts == 0 and keep stored validators for If-Range.
+    let transport = QueueTransport::new(vec![
+        Box::new(move |req| {
+            assert_eq!(req.range_start, 0);
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::FullContent,
+                total_bytes: Some(payload.len() as u64),
+                content_length: Some(payload.len() as u64),
+                etag: Some("\"etag-stable-v1\"".to_owned()),
+                last_modified: Some("Fri, 25 Dec 2026 00:00:00 GMT".to_owned()),
+                stream: FailOnceStream::from_items(vec![
+                    FailOnceChunk::Bytes(payload[..split1].to_vec()),
+                    FailOnceChunk::Error(DownloadTransportError::Transient {
+                        message: "drop #1".to_owned(),
+                    }),
+                ]),
+            })
+        }),
+        Box::new(move |req| {
+            assert_eq!(req.range_start, split1 as u64);
+            assert_eq!(req.if_range_etag.as_deref(), Some("\"etag-stable-v1\""));
+            assert_eq!(
+                req.if_range_last_modified.as_deref(),
+                Some("Fri, 25 Dec 2026 00:00:00 GMT")
+            );
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::PartialContent {
+                    offset: split1 as u64,
+                },
+                total_bytes: Some(payload.len() as u64),
+                content_length: Some((payload.len() - split1) as u64),
+                etag: None,
+                last_modified: None,
+                stream: FailOnceStream::from_items(vec![
+                    FailOnceChunk::Bytes(payload[split1..split2].to_vec()),
+                    FailOnceChunk::Error(DownloadTransportError::Transient {
+                        message: "drop #2".to_owned(),
+                    }),
+                ]),
+            })
+        }),
+        Box::new(move |req| {
+            assert_eq!(req.range_start, split2 as u64);
+            assert_eq!(req.if_range_etag.as_deref(), Some("\"etag-stable-v1\""));
+            assert_eq!(
+                req.if_range_last_modified.as_deref(),
+                Some("Fri, 25 Dec 2026 00:00:00 GMT")
+            );
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::PartialContent {
+                    offset: split2 as u64,
+                },
+                total_bytes: Some(payload.len() as u64),
+                content_length: Some((payload.len() - split2) as u64),
+                etag: Some("\"etag-stable-v1\"".to_owned()),
+                last_modified: None,
+                stream: VecStream::from_slices(&[&payload[split2..]]),
+            })
+        }),
+    ]);
+
+    let spec = DownloadSpec::new(
+        "https://downloads.example.invalid/omitted-validators.bin",
+        &dest_dir,
+        "omitted-validators.bin",
+        expected,
+        1024,
+    )
+    .with_retry_policy(DownloadRetryPolicy {
+        max_retries: 3,
+        initial_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(5),
+        max_restarts: 0,
+    });
+
+    let outcome = VerifiedDownloader::new(transport)
+        .download(&spec)
+        .await
+        .unwrap();
+    assert_eq!(outcome.attempts, 3);
+    assert_eq!(outcome.bytes_total, payload.len() as u64);
+    assert_eq!(outcome.sha256, expected);
+    assert_eq!(
+        outcome.resolution,
+        DownloadResolution::Resumed {
+            resumed_offset: split1 as u64
+        }
+    );
+    assert_eq!(fs::read(&outcome.destination_path).unwrap(), payload);
+
+    // 2. If the server silently altered bytes while omitting validators on 206, final pinned
+    //    SHA-256 verification still rejects the transfer and preserves any existing destination.
+    let guarded_dest = dest_dir.join("tampered-omitted.bin");
+    private::replace_file(&guarded_dest, b"existing-good-copy").unwrap();
+    let tampered_transport = QueueTransport::new(vec![
+        Box::new(move |_| {
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::FullContent,
+                total_bytes: Some(payload.len() as u64),
+                content_length: Some(payload.len() as u64),
+                etag: Some("\"etag-v1\"".to_owned()),
+                last_modified: Some("Fri, 25 Dec 2026 00:00:00 GMT".to_owned()),
+                stream: FailOnceStream::from_items(vec![
+                    FailOnceChunk::Bytes(payload[..split1].to_vec()),
+                    FailOnceChunk::Error(DownloadTransportError::Transient {
+                        message: "drop".to_owned(),
+                    }),
+                ]),
+            })
+        }),
+        Box::new(move |_| {
+            let mut altered = payload[split1..].to_vec();
+            altered[0] ^= 0xFF;
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::PartialContent {
+                    offset: split1 as u64,
+                },
+                total_bytes: Some(payload.len() as u64),
+                content_length: Some(altered.len() as u64),
+                etag: None,
+                last_modified: None,
+                stream: FailOnceStream::from_items(vec![FailOnceChunk::Bytes(altered)]),
+            })
+        }),
+    ]);
+
+    let tampered_spec = DownloadSpec::new(
+        "https://downloads.example.invalid/tampered-omitted.bin",
+        &dest_dir,
+        "tampered-omitted.bin",
+        expected,
+        1024,
+    )
+    .with_retry_policy(DownloadRetryPolicy {
+        max_retries: 2,
+        initial_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(5),
+        max_restarts: 0,
+    });
+
+    let err = VerifiedDownloader::new(tampered_transport)
+        .download(&tampered_spec)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DownloadError::DigestMismatch { .. }));
+    assert_eq!(fs::read(&guarded_dest).unwrap(), b"existing-good-copy");
+    assert!(!tampered_spec.part_path().unwrap().exists());
+}
+
+#[tokio::test]
+async fn contradictory_validators_on_206_force_restart_even_when_other_validator_is_omitted() {
+    let root = TempDir::new().unwrap();
+    let dest_dir = trusted_dest_dir(&root);
+    let payload_v2 = b"fresh-v2-payload-after-contradictory-validator";
+    let expected_v2 = sha256_of(payload_v2);
+    let prefix = b"stale-v1-prefix-";
+
+    // Case 1: 206 omits ETag but sends a contradictory Last-Modified -> must restart from 0.
+    let lm_contradict_transport = QueueTransport::new(vec![
+        Box::new(move |req| {
+            assert_eq!(req.range_start, 0);
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::FullContent,
+                total_bytes: Some(64),
+                content_length: Some(64),
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: Some("Fri, 25 Dec 2026 00:00:00 GMT".to_owned()),
+                stream: FailOnceStream::from_items(vec![
+                    FailOnceChunk::Bytes(prefix.to_vec()),
+                    FailOnceChunk::Error(DownloadTransportError::Transient {
+                        message: "eof".to_owned(),
+                    }),
+                ]),
+            })
+        }),
+        Box::new(move |req| {
+            assert_eq!(req.range_start, prefix.len() as u64);
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::PartialContent {
+                    offset: prefix.len() as u64,
+                },
+                total_bytes: Some(payload_v2.len() as u64),
+                content_length: Some((payload_v2.len() - prefix.len()) as u64),
+                etag: None,
+                last_modified: Some("Sat, 26 Dec 2026 00:00:00 GMT".to_owned()),
+                stream: VecStream::from_slices(&[b"must-be-discarded"]),
+            })
+        }),
+        Box::new(move |req| {
+            assert_eq!(req.range_start, 0);
+            assert!(req.if_range_etag.is_none());
+            assert!(req.if_range_last_modified.is_none());
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::FullContent,
+                total_bytes: Some(payload_v2.len() as u64),
+                content_length: Some(payload_v2.len() as u64),
+                etag: Some("\"v2\"".to_owned()),
+                last_modified: Some("Sat, 26 Dec 2026 00:00:00 GMT".to_owned()),
+                stream: VecStream::from_slices(&[payload_v2]),
+            })
+        }),
+    ]);
+
+    let spec_lm = DownloadSpec::new(
+        "https://downloads.example.invalid/contradict-lm.bin",
+        &dest_dir,
+        "contradict-lm.bin",
+        expected_v2,
+        1024,
+    )
+    .with_retry_policy(DownloadRetryPolicy {
+        max_retries: 2,
+        initial_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(5),
+        max_restarts: 1,
+    });
+    let outcome_lm = VerifiedDownloader::new(lm_contradict_transport)
+        .download(&spec_lm)
+        .await
+        .unwrap();
+    assert_eq!(outcome_lm.resolution, DownloadResolution::RestartedFromZero);
+    assert_eq!(outcome_lm.attempts, 3);
+    assert_eq!(fs::read(&outcome_lm.destination_path).unwrap(), payload_v2);
+
+    // Case 2: 206 sends a contradictory ETag while omitting Last-Modified -> must restart from 0.
+    let etag_contradict_transport = QueueTransport::new(vec![
+        Box::new(move |_| {
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::FullContent,
+                total_bytes: Some(64),
+                content_length: Some(64),
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: Some("Fri, 25 Dec 2026 00:00:00 GMT".to_owned()),
+                stream: FailOnceStream::from_items(vec![
+                    FailOnceChunk::Bytes(prefix.to_vec()),
+                    FailOnceChunk::Error(DownloadTransportError::Transient {
+                        message: "eof".to_owned(),
+                    }),
+                ]),
+            })
+        }),
+        Box::new(move |req| {
+            assert_eq!(req.range_start, prefix.len() as u64);
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::PartialContent {
+                    offset: prefix.len() as u64,
+                },
+                total_bytes: Some(payload_v2.len() as u64),
+                content_length: Some((payload_v2.len() - prefix.len()) as u64),
+                etag: Some("\"v2\"".to_owned()),
+                last_modified: None,
+                stream: VecStream::from_slices(&[b"must-be-discarded"]),
+            })
+        }),
+        Box::new(move |req| {
+            assert_eq!(req.range_start, 0);
+            Ok(DownloadStreamResponse {
+                status: DownloadStreamStatus::FullContent,
+                total_bytes: Some(payload_v2.len() as u64),
+                content_length: Some(payload_v2.len() as u64),
+                etag: Some("\"v2\"".to_owned()),
+                last_modified: None,
+                stream: VecStream::from_slices(&[payload_v2]),
+            })
+        }),
+    ]);
+
+    let spec_etag = DownloadSpec::new(
+        "https://downloads.example.invalid/contradict-etag.bin",
+        &dest_dir,
+        "contradict-etag.bin",
+        expected_v2,
+        1024,
+    )
+    .with_retry_policy(DownloadRetryPolicy {
+        max_retries: 2,
+        initial_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(5),
+        max_restarts: 1,
+    });
+    let outcome_etag = VerifiedDownloader::new(etag_contradict_transport)
+        .download(&spec_etag)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome_etag.resolution,
+        DownloadResolution::RestartedFromZero
+    );
+    assert_eq!(outcome_etag.attempts, 3);
+    assert_eq!(
+        fs::read(&outcome_etag.destination_path).unwrap(),
+        payload_v2
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn adversarial_source_swap_before_commit_never_publishes_unverified_bytes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempDir::new().unwrap();
+    let dest_dir = trusted_dest_dir(&root);
+    let existing_dest = dest_dir.join("tool.bin");
+    private::replace_file(&existing_dest, b"existing-trusted-version").unwrap();
+
+    let payload = b"verified-new-version-payload";
+    let expected = sha256_of(payload);
+    let spec = DownloadSpec::new(
+        "https://downloads.example.invalid/tool.bin",
+        &dest_dir,
+        "tool.bin",
+        expected,
+        1024,
+    );
+    let part_path = spec.part_path().unwrap();
+    let moved_part = dest_dir.join("tool.bin.part.moved");
+
+    let transport = QueueTransport::new(vec![Box::new(move |_| {
+        Ok(DownloadStreamResponse {
+            status: DownloadStreamStatus::FullContent,
+            total_bytes: Some(payload.len() as u64),
+            content_length: Some(payload.len() as u64),
+            etag: None,
+            last_modified: None,
+            stream: VecStream::from_slices(&[payload]),
+        })
+    })]);
+
+    let mut swapped = false;
+    let err = VerifiedDownloader::new(transport)
+        .download_with_progress(&spec, |progress| {
+            if !swapped && progress.bytes_written == payload.len() as u64 {
+                swapped = true;
+                // Rename away the exclusively locked `.part` and substitute another private
+                // regular file containing unverified bytes right before SHA-256 + commit.
+                fs::rename(&part_path, &moved_part).unwrap();
+                fs::write(&part_path, b"EVIL-UNVERIFIED-BYTES").unwrap();
+                fs::set_permissions(&part_path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        })
+        .await
+        .unwrap_err();
+
+    assert!(swapped);
+    assert!(
+        matches!(err, DownloadError::InvalidPath { .. }),
+        "expected InvalidPath on source swap, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(&existing_dest).unwrap(),
+        b"existing-trusted-version"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn adversarial_ancestor_swap_before_commit_refuses_symlink_and_replaced_directory() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let root = TempDir::new().unwrap();
+    let dest_dir = trusted_dest_dir(&root);
+    let payload = b"verified-ancestor-swap-payload";
+    let expected = sha256_of(payload);
+
+    // 1. Intermediate relative_path ancestor swapped to a symlink pointing outside the tree.
+    let outside_dir = root.path().join("outside");
+    let outside_nested = outside_dir.join("nested");
+    fs::create_dir_all(&outside_nested).unwrap();
+    let outside_sentinel = outside_nested.join("tool.bin");
+    fs::write(&outside_sentinel, b"outside-sentinel").unwrap();
+
+    let spec_symlink_ancestor = DownloadSpec::new(
+        "https://downloads.example.invalid/ancestor-symlink",
+        &dest_dir,
+        "sub/nested/tool.bin",
+        expected,
+        1024,
+    );
+    let transport_symlink = QueueTransport::new(vec![Box::new(move |_| {
+        Ok(DownloadStreamResponse {
+            status: DownloadStreamStatus::FullContent,
+            total_bytes: Some(payload.len() as u64),
+            content_length: Some(payload.len() as u64),
+            etag: None,
+            last_modified: None,
+            stream: VecStream::from_slices(&[payload]),
+        })
+    })]);
+    let sub_dir = dest_dir.join("sub");
+    let moved_sub = dest_dir.join("sub.moved");
+    let decoy_part = outside_nested.join("tool.bin.part");
+    let mut swapped_symlink = false;
+    let err = VerifiedDownloader::new(transport_symlink)
+        .download_with_progress(&spec_symlink_ancestor, |progress| {
+            if !swapped_symlink && progress.bytes_written == payload.len() as u64 {
+                swapped_symlink = true;
+                fs::rename(&sub_dir, &moved_sub).unwrap();
+                symlink(&outside_dir, &sub_dir).unwrap();
+                fs::write(&decoy_part, b"EVIL-OUTSIDE-BYTES").unwrap();
+                fs::set_permissions(&decoy_part, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(swapped_symlink);
+    assert!(
+        matches!(err, DownloadError::SymlinkRefused { .. }),
+        "expected SymlinkRefused on ancestor symlink swap, got {err:?}"
+    );
+    assert_eq!(fs::read(&outside_sentinel).unwrap(), b"outside-sentinel");
+    assert!(!moved_sub.join("nested/tool.bin").exists());
+
+    // 2. Intermediate relative_path ancestor swapped to a fresh real directory tree.
+    let spec_real_ancestor = DownloadSpec::new(
+        "https://downloads.example.invalid/ancestor-real",
+        &dest_dir,
+        "real_sub/nested/tool.bin",
+        expected,
+        1024,
+    );
+    let transport_real = QueueTransport::new(vec![Box::new(move |_| {
+        Ok(DownloadStreamResponse {
+            status: DownloadStreamStatus::FullContent,
+            total_bytes: Some(payload.len() as u64),
+            content_length: Some(payload.len() as u64),
+            etag: None,
+            last_modified: None,
+            stream: VecStream::from_slices(&[payload]),
+        })
+    })]);
+    let real_sub = dest_dir.join("real_sub");
+    let moved_real_sub = dest_dir.join("real_sub.moved");
+    let mut swapped_real = false;
+    let err = VerifiedDownloader::new(transport_real)
+        .download_with_progress(&spec_real_ancestor, |progress| {
+            if !swapped_real && progress.bytes_written == payload.len() as u64 {
+                swapped_real = true;
+                fs::rename(&real_sub, &moved_real_sub).unwrap();
+                let replacement_nested = real_sub.join("nested");
+                private::create_trusted_dir(&replacement_nested).unwrap();
+                let replacement_part = replacement_nested.join("tool.bin.part");
+                fs::write(&replacement_part, b"EVIL-REPLACED-DIR").unwrap();
+                fs::set_permissions(&replacement_part, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(swapped_real);
+    assert!(
+        matches!(err, DownloadError::InvalidPath { .. }),
+        "expected InvalidPath on replaced ancestor directory, got {err:?}"
+    );
+    assert!(!real_sub.join("nested/tool.bin").exists());
+    assert!(!moved_real_sub.join("nested/tool.bin").exists());
+
+    // 3. Ancestor above destination_dir itself swapped to a symlink before commit.
+    let jail = root.path().join("jail");
+    let jail_downloads = jail.join("downloads");
+    private::create_trusted_dir(&jail_downloads).unwrap();
+    let outside_jail = root.path().join("outside-jail");
+    let outside_jail_downloads = outside_jail.join("downloads");
+    private::create_trusted_dir(&outside_jail_downloads).unwrap();
+    let outside_jail_sentinel = outside_jail_downloads.join("tool.bin");
+    fs::write(&outside_jail_sentinel, b"outside-jail-sentinel").unwrap();
+
+    let spec_above_root = DownloadSpec::new(
+        "https://downloads.example.invalid/above-root",
+        &jail_downloads,
+        "tool.bin",
+        expected,
+        1024,
+    );
+    let transport_above_root = QueueTransport::new(vec![Box::new(move |_| {
+        Ok(DownloadStreamResponse {
+            status: DownloadStreamStatus::FullContent,
+            total_bytes: Some(payload.len() as u64),
+            content_length: Some(payload.len() as u64),
+            etag: None,
+            last_modified: None,
+            stream: VecStream::from_slices(&[payload]),
+        })
+    })]);
+    let moved_jail = root.path().join("jail.moved");
+    let outside_jail_decoy = outside_jail_downloads.join("tool.bin.part");
+    let mut swapped_above = false;
+    let err = VerifiedDownloader::new(transport_above_root)
+        .download_with_progress(&spec_above_root, |progress| {
+            if !swapped_above && progress.bytes_written == payload.len() as u64 {
+                swapped_above = true;
+                fs::rename(&jail, &moved_jail).unwrap();
+                symlink(&outside_jail, &jail).unwrap();
+                fs::write(&outside_jail_decoy, b"EVIL-JAIL-ESCAPE").unwrap();
+                fs::set_permissions(&outside_jail_decoy, fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(swapped_above);
+    assert!(
+        matches!(err, DownloadError::InvalidPath { .. }),
+        "expected InvalidPath on above-root ancestor swap, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(&outside_jail_sentinel).unwrap(),
+        b"outside-jail-sentinel"
+    );
+    assert!(!moved_jail.join("downloads/tool.bin").exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_directory_junctions_are_refused_for_root_ancestor_and_relative_components() {
+    use std::{path::Path, process::Command};
+
+    // Wine does not support NTFS reparse points.
+    if Path::new(r"C:\windows\system32\winecfg.exe").exists() {
+        return;
+    }
+
+    let root = TempDir::new().unwrap();
+    let outside_dir = root.path().join("outside");
+    let outside_existing_sub = outside_dir.join("existing_sub");
+    fs::create_dir_all(&outside_existing_sub).unwrap();
+    let expected = sha256_of(b"safe-payload");
+
+    let make_junction = |junction: &Path, target: &Path| {
+        let output = Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j"])
+            .args([junction, target])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+
+    // 1. Junction as destination_dir itself, and as an intermediate ancestor of destination_dir
+    //    (both for a missing child directory and an existing child directory).
+    let junc_root = root.path().join("junc-root");
+    make_junction(&junc_root, &outside_dir);
+
+    for dest_dir in [
+        junc_root.clone(),
+        junc_root.join("missing_sub"),
+        junc_root.join("existing_sub"),
+    ] {
+        let downloader = VerifiedDownloader::new(QueueTransport::new(vec![]));
+        let spec = DownloadSpec::new(
+            "https://downloads.example.invalid/junc-root.bin",
+            &dest_dir,
+            "file.bin",
+            expected,
+            1024,
+        );
+        let err = downloader.download(&spec).await.unwrap_err();
+        assert!(
+            matches!(err, DownloadError::SymlinkRefused { .. }),
+            "expected SymlinkRefused for destination_dir {}, got {err:?}",
+            dest_dir.display()
+        );
+        assert_eq!(downloader.transport().request_count(), 0);
+    }
+    assert!(!outside_dir.join("missing_sub").exists());
+
+    // 2. Junction as a relative_path directory component and as the destination slot itself.
+    let dest_root = trusted_dest_dir(&root);
+    let junc_sub = dest_root.join("junc-sub");
+    make_junction(&junc_sub, &outside_dir);
+
+    for rel_path in ["junc-sub/file.bin", "junc-sub/missing/file.bin", "junc-sub"] {
+        let downloader = VerifiedDownloader::new(QueueTransport::new(vec![]));
+        let spec = DownloadSpec::new(
+            "https://downloads.example.invalid/junc-rel.bin",
+            &dest_root,
+            rel_path,
+            expected,
+            1024,
+        );
+        let err = downloader.download(&spec).await.unwrap_err();
+        assert!(
+            matches!(err, DownloadError::SymlinkRefused { .. }),
+            "expected SymlinkRefused for relative_path {rel_path:?}, got {err:?}"
+        );
+        assert_eq!(downloader.transport().request_count(), 0);
+    }
+    assert!(!outside_dir.join("missing").exists());
+    assert!(!outside_dir.join("file.bin").exists());
+    assert!(!outside_existing_sub.join("file.bin").exists());
+}

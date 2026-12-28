@@ -30,7 +30,7 @@ use windows_sys::Win32::{
 };
 
 use crate::{
-    atomic_file::symlink_refused,
+    atomic_file::{is_link_or_reparse_point, symlink_refused},
     paths::wide_path,
     windows::{LocalDescriptor, ObjectSecurity, Sid, error_from},
 };
@@ -162,7 +162,7 @@ fn open_for_rules(path: &Path, access: u32) -> io::Result<File> {
 pub(super) fn restrict_existing(path: &Path) -> io::Result<()> {
     let file = open_for_rules(path, WRITE_DAC)?;
     let meta = file.metadata()?;
-    if meta.file_type().is_symlink() {
+    if is_link_or_reparse_point(&meta) {
         return Err(symlink_refused(path));
     }
     // Another owner could change the rules back.
@@ -220,7 +220,7 @@ fn set_rules(file: &File, descriptor: &LocalDescriptor) -> io::Result<()> {
 
 pub(super) fn check_owner_only(path: &Path) -> io::Result<()> {
     let file = open_for_rules(path, 0)?;
-    if file.metadata()?.file_type().is_symlink() {
+    if is_link_or_reparse_point(&file.metadata()?) {
         return Err(symlink_refused(path));
     }
     let user = Sid::current_user()?;
@@ -238,7 +238,7 @@ pub(super) fn check_owner_only(path: &Path) -> io::Result<()> {
 }
 pub(super) fn check_private(path: &Path) -> io::Result<()> {
     let file = open_for_rules(path, 0)?;
-    if file.metadata()?.file_type().is_symlink() {
+    if is_link_or_reparse_point(&file.metadata()?) {
         return Err(symlink_refused(path));
     }
     let user = Sid::current_user()?;
