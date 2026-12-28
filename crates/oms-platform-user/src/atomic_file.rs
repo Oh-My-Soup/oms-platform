@@ -164,19 +164,17 @@ fn publish_if_absent(
 /// On Unix, commit runs strictly through the stable directory handle in `parent`: it re-verifies
 /// ownership, private mode, single-link count, and exact `(dev, ino)` identity between `file` and
 /// `staged_path`'s directory entry inside `parent`, then publishes directly from the open `file`
-/// inode straight into `target` with no intermediate temporary commit file and no name-based
-/// `renameat(2)`:
+/// inode straight into an absent `target` with no intermediate temporary commit file and no
+/// name-based `renameat(2)`:
 /// - On Linux, directly links `/proc/self/fd/<fd>` to `target` via `linkat(2)`.
 /// - On macOS, directly clones `file`'s vnode to `target` via `fclonefileat(2)`.
-/// - Because neither Linux nor macOS provides an unprivileged fd-bound overwrite syscall, when
-///   `target` already exists (`EEXIST`), commit re-verifies `file`, `staged_path`, and that
-///   `target` is a regular non-symlink file, unlinks `target`, and immediately invokes the direct
-///   inode-bound `linkat(2)` / `fclonefileat(2)` into `target` — failing closed (`AlreadyExists`)
-///   if a concurrent writer recreates `target` in between. Using a direct fd-bound primitive
-///   instead of `renameat(2)` from a temporary filename eliminates the parent-writer TOCTOU race
-///   where an enumerated temp source could be swapped for unverified bytes prior to rename.
-/// - Whenever an inode-bound publication primitive is unavailable on the host filesystem or OS,
-///   commit fails closed with `ErrorKind::Unsupported`.
+/// - Neither platform provides an unprivileged syscall that atomically replaces an existing target
+///   while binding the source to an open descriptor. Existing targets are therefore left
+///   byte-for-byte intact and rejected with `ErrorKind::Unsupported`; commit never creates a
+///   visibility gap by unlinking first and never falls back to an attacker-replaceable named
+///   source.
+/// - Whenever an exact inode-bound publication primitive is unavailable on the host filesystem or
+///   OS, commit fails closed with `ErrorKind::Unsupported`.
 /// - Finally syncs `parent`'s descriptor before releasing the lock and closing `file`.
 ///
 /// On Windows, every directory component of `parent`, as well as `staged_path` and `target`, is
@@ -463,7 +461,28 @@ mod tests {
         fs::remove_file(&linked_target).unwrap();
         fs::remove_file(&staged).unwrap();
 
-        // 5. Intact staged file commits atomically and leaves no leftover temp files.
+        // 5. Replacing an existing target fails closed and preserves its exact bytes because
+        // Unix has no descriptor-bound atomic replacement primitive.
+        let mut replacement =
+            crate::unix::create_new_private_file_at(&parent_handle, staged_name, true).unwrap();
+        replacement.try_lock().unwrap();
+        replacement.write_all(b"verified-replacement").unwrap();
+        let err = commit_staged_file(
+            CommitParentDir {
+                path: &parent_dir,
+                handle: &parent_handle,
+            },
+            replacement,
+            &staged,
+            &target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert_eq!(fs::read(&target).unwrap(), b"trusted-old");
+        fs::remove_file(&staged).unwrap();
+
+        // 6. Publishing to an absent destination remains descriptor-bound and atomic.
+        fs::remove_file(&target).unwrap();
         let mut intact =
             crate::unix::create_new_private_file_at(&parent_handle, staged_name, true).unwrap();
         intact.try_lock().unwrap();

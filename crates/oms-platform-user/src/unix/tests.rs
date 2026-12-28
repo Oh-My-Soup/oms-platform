@@ -8,10 +8,7 @@ use std::{
     path::Path,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::{
-    io,
-    os::unix::fs::{MetadataExt as _, symlink},
-};
+use std::{io, os::unix::fs::MetadataExt as _};
 
 use tempfile::TempDir;
 
@@ -28,7 +25,7 @@ use crate::private;
 struct ScriptedCommitHooks<F1, F2, F3> {
     publish: F1,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    after_unlink_target: F2,
+    before_replace_target: F2,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     unlink_staged: F3,
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -46,8 +43,8 @@ where
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn after_unlink_target(&mut self) {
-        (self.after_unlink_target)();
+    fn before_replace_target(&mut self) {
+        (self.before_replace_target)();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -58,7 +55,7 @@ where
 
 fn new_hooks<F1, F2, F3>(
     publish: F1,
-    after_unlink_target: F2,
+    before_replace_target: F2,
     unlink_staged: F3,
 ) -> ScriptedCommitHooks<F1, F2, F3>
 where
@@ -69,11 +66,11 @@ where
     ScriptedCommitHooks {
         publish,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        after_unlink_target,
+        before_replace_target,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         unlink_staged,
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        _unused: (after_unlink_target, unlink_staged),
+        _unused: (before_replace_target, unlink_staged),
     }
 }
 
@@ -298,7 +295,8 @@ fn check_to_publish_boundary_unlink_swap_fails_closed_without_publishing_unverif
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn direct_publish_creates_no_temp_entries_and_fails_closed_on_post_unlink_target_races() {
+fn existing_target_replacement_preserves_old_bytes_on_unsupported_race_and_panic() {
+    const OLD_BYTES: &[u8] = b"trusted-old";
     let root = TempDir::new().unwrap();
     let parent_dir = root.path().join("stage");
     private::create_trusted_dir(&parent_dir).unwrap();
@@ -309,241 +307,122 @@ fn direct_publish_creates_no_temp_entries_and_fails_closed_on_post_unlink_target
     let target = parent_dir.join(target_name);
     let staged = parent_dir.join(staged_name);
     let moved = parent_dir.join("artifact.bin.part.moved");
-    let outside = root.path().join("outside-secret");
-    fs::write(&outside, b"outside-untouched").unwrap();
 
-    // 1. Clean overwrite confirms zero `.tmp-*` entries exist at EVERY hook boundary.
-    private::replace_file(&target, b"trusted-old").unwrap();
-    let verified_clean = stage_verified_file(&parent_handle, staged_name, b"verified-clean", 0o600);
+    // 1. The create-only fd-bound primitive reports EEXIST, replacement fails closed with a typed
+    //    Unsupported error, and the old target remains byte-identical at every hook boundary.
+    private::replace_file(&target, OLD_BYTES).unwrap();
+    let verified = stage_verified_file(&parent_handle, staged_name, b"verified-new", 0o600);
     let mut saw_publish = false;
-    let mut saw_after_unlink = false;
-    let mut saw_before_unlink_staged = false;
-    let request_clean = CommitRequest {
+    let mut saw_replace = false;
+    let mut reached_staged_cleanup = false;
+    let request = CommitRequest {
         parent_dir: &parent_handle,
-        file: &verified_clean,
+        file: &verified,
         staged_name,
         target_name,
         staged_path: &staged,
         target_path: &target,
     };
-    let mut hooks_clean = new_hooks(
+    let mut hooks = new_hooks(
         || {
             saw_publish = true;
+            assert_eq!(fs::read(&target).unwrap(), OLD_BYTES);
             assert_no_commit_temp_entries(&parent_dir);
         },
         || {
-            saw_after_unlink = true;
+            saw_replace = true;
+            assert_eq!(fs::read(&target).unwrap(), OLD_BYTES);
             assert_no_commit_temp_entries(&parent_dir);
         },
-        || {
-            saw_before_unlink_staged = true;
-            assert_no_commit_temp_entries(&parent_dir);
-        },
+        || reached_staged_cleanup = true,
     );
-    commit_verified_file_with_hooks(
-        &request_clean,
+    let error = commit_verified_file_with_hooks(
+        &request,
         #[cfg(target_os = "linux")]
         "/proc/self/fd",
-        &mut hooks_clean,
-    )
-    .unwrap();
-    drop(verified_clean.unlock());
-    drop(verified_clean);
-    assert!(saw_publish && saw_after_unlink && saw_before_unlink_staged);
-    assert_eq!(fs::read(&target).unwrap(), b"verified-clean");
-    assert_no_commit_temp_entries(&parent_dir);
-
-    // 2. Attacker creates evil `target` right after `unlinkat(target)` -> direct `linkat` /
-    //    `fclonefileat` fails closed with `AlreadyExists` (never returns Ok on evil bytes).
-    private::replace_file(&target, b"trusted-old").unwrap();
-    let verified_race_file =
-        stage_verified_file(&parent_handle, staged_name, b"verified-new", 0o600);
-    let mut planted_evil_target = false;
-    let request_race_file = CommitRequest {
-        parent_dir: &parent_handle,
-        file: &verified_race_file,
-        staged_name,
-        target_name,
-        staged_path: &staged,
-        target_path: &target,
-    };
-    let mut hooks_race_file = new_hooks(
-        || {},
-        || {
-            planted_evil_target = true;
-            assert_no_commit_temp_entries(&parent_dir);
-            write_private_evil_replacement(&target);
-        },
-        || {},
-    );
-    let err = commit_verified_file_with_hooks(
-        &request_race_file,
-        #[cfg(target_os = "linux")]
-        "/proc/self/fd",
-        &mut hooks_race_file,
+        &mut hooks,
     )
     .unwrap_err();
-    drop(verified_race_file.unlock());
-    drop(verified_race_file);
-    assert!(planted_evil_target);
-    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    drop(verified.unlock());
+    drop(verified);
+    assert!(saw_publish && saw_replace);
+    assert!(!reached_staged_cleanup);
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_eq!(fs::read(&target).unwrap(), OLD_BYTES);
+    assert_eq!(fs::read(&staged).unwrap(), b"verified-new");
     assert_no_commit_temp_entries(&parent_dir);
     fs::remove_file(&staged).unwrap();
 
-    // 3. Attacker plants a symlink at `target` right after `unlinkat(target)` -> fails closed with
-    //    `AlreadyExists` and leaves the symlink target completely untouched.
-    private::replace_file(&target, b"trusted-old").unwrap();
-    let verified_race_sym =
-        stage_verified_file(&parent_handle, staged_name, b"verified-new", 0o600);
-    let mut planted_symlink = false;
-    let request_race_sym = CommitRequest {
+    // 2. A `.part` substitution at the final replacement boundary is detected while the old
+    //    target remains continuously readable and unchanged.
+    let raced = stage_verified_file(&parent_handle, staged_name, b"verified-race", 0o600);
+    let request_raced = CommitRequest {
         parent_dir: &parent_handle,
-        file: &verified_race_sym,
+        file: &raced,
         staged_name,
         target_name,
         staged_path: &staged,
         target_path: &target,
     };
-    let mut hooks_race_sym = new_hooks(
+    let mut raced_hook = false;
+    let mut race_hooks = new_hooks(
         || {},
         || {
-            planted_symlink = true;
-            symlink(&outside, &target).unwrap();
-        },
-        || {},
-    );
-    let err = commit_verified_file_with_hooks(
-        &request_race_sym,
-        #[cfg(target_os = "linux")]
-        "/proc/self/fd",
-        &mut hooks_race_sym,
-    )
-    .unwrap_err();
-    drop(verified_race_sym.unlock());
-    drop(verified_race_sym);
-    assert!(planted_symlink);
-    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
-    assert!(target.is_symlink());
-    assert_eq!(fs::read(&outside).unwrap(), b"outside-untouched");
-    fs::remove_file(&target).unwrap();
-    fs::remove_file(&staged).unwrap();
-
-    // 4. Attacker moves + replaces `.part` right after `unlinkat(target)` and before the final
-    //    `linkat` / `fclonefileat` -> final syscall binds only the open verified fd (never evil),
-    //    and post-publish check detects the `.part` move and rolls back `target`.
-    private::replace_file(&target, b"trusted-old").unwrap();
-    let verified_post_unlink_move =
-        stage_verified_file(&parent_handle, staged_name, b"verified-new", 0o600);
-    let mut moved_post_unlink = false;
-    let request_post_unlink_move = CommitRequest {
-        parent_dir: &parent_handle,
-        file: &verified_post_unlink_move,
-        staged_name,
-        target_name,
-        staged_path: &staged,
-        target_path: &target,
-    };
-    let mut hooks_post_unlink_move = new_hooks(
-        || {},
-        || {
-            moved_post_unlink = true;
+            raced_hook = true;
+            assert_eq!(fs::read(&target).unwrap(), OLD_BYTES);
             fs::rename(&staged, &moved).unwrap();
             write_private_evil_replacement(&staged);
+            assert_eq!(fs::read(&target).unwrap(), OLD_BYTES);
         },
         || {},
     );
-    let err = commit_verified_file_with_hooks(
-        &request_post_unlink_move,
+    let error = commit_verified_file_with_hooks(
+        &request_raced,
         #[cfg(target_os = "linux")]
         "/proc/self/fd",
-        &mut hooks_post_unlink_move,
+        &mut race_hooks,
     )
     .unwrap_err();
-    drop(verified_post_unlink_move.unlock());
-    drop(verified_post_unlink_move);
-    assert!(moved_post_unlink);
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert!(!target.exists());
-    assert_eq!(fs::read(&staged).unwrap(), b"EVIL-UNVERIFIED-BYTES");
+    drop(raced.unlock());
+    drop(raced);
+    assert!(raced_hook);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(fs::read(&target).unwrap(), OLD_BYTES);
     fs::remove_file(&staged).unwrap();
     fs::remove_file(&moved).unwrap();
 
-    // 5. Attacker unlinks + replaces `.part` right after `unlinkat(target)` -> fails closed and
-    //    never publishes evil bytes.
-    private::replace_file(&target, b"trusted-old").unwrap();
-    let verified_post_unlink_rm =
-        stage_verified_file(&parent_handle, staged_name, b"verified-new", 0o600);
-    let mut removed_post_unlink = false;
-    let request_post_unlink_rm = CommitRequest {
+    // 3. A panic at the final replacement boundary models abrupt unwinding/crash. No target
+    //    mutation has happened, so recovery observes the complete old file rather than NotFound.
+    let panicking = stage_verified_file(&parent_handle, staged_name, b"verified-panic", 0o600);
+    let request_panicking = CommitRequest {
         parent_dir: &parent_handle,
-        file: &verified_post_unlink_rm,
+        file: &panicking,
         staged_name,
         target_name,
         staged_path: &staged,
         target_path: &target,
     };
-    let mut hooks_post_unlink_rm = new_hooks(
+    let mut panic_hooks = new_hooks(
         || {},
         || {
-            removed_post_unlink = true;
-            fs::remove_file(&staged).unwrap();
-            write_private_evil_replacement(&staged);
+            assert_eq!(fs::read(&target).unwrap(), OLD_BYTES);
+            panic!("simulated abrupt failure before replacement");
         },
         || {},
     );
-    let err = commit_verified_file_with_hooks(
-        &request_post_unlink_rm,
-        #[cfg(target_os = "linux")]
-        "/proc/self/fd",
-        &mut hooks_post_unlink_rm,
-    )
-    .unwrap_err();
-    drop(verified_post_unlink_rm.unlock());
-    drop(verified_post_unlink_rm);
-    assert!(removed_post_unlink);
-    assert!(matches!(
-        err.kind(),
-        ErrorKind::NotFound | ErrorKind::PermissionDenied
-    ));
-    assert!(!target.exists());
-    fs::remove_file(&staged).unwrap();
-
-    // 6. Attacker swaps existing `target` to a symlink right before publish -> refused BEFORE
-    //    `unlinkat(target)`, leaving both the symlink and outside target untouched.
-    private::replace_file(&target, b"trusted-old").unwrap();
-    let verified_pre_sym = stage_verified_file(&parent_handle, staged_name, b"verified-new", 0o600);
-    let mut swapped_to_sym = false;
-    let request_pre_sym = CommitRequest {
-        parent_dir: &parent_handle,
-        file: &verified_pre_sym,
-        staged_name,
-        target_name,
-        staged_path: &staged,
-        target_path: &target,
-    };
-    let mut hooks_pre_sym = new_hooks(
-        || {
-            swapped_to_sym = true;
-            fs::remove_file(&target).unwrap();
-            symlink(&outside, &target).unwrap();
-        },
-        || {},
-        || {},
-    );
-    let err = commit_verified_file_with_hooks(
-        &request_pre_sym,
-        #[cfg(target_os = "linux")]
-        "/proc/self/fd",
-        &mut hooks_pre_sym,
-    )
-    .unwrap_err();
-    drop(verified_pre_sym.unlock());
-    drop(verified_pre_sym);
-    assert!(swapped_to_sym);
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert!(err.to_string().contains("is a symlink"));
-    assert!(target.is_symlink());
-    assert_eq!(fs::read(&outside).unwrap(), b"outside-untouched");
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(commit_verified_file_with_hooks(
+            &request_panicking,
+            #[cfg(target_os = "linux")]
+            "/proc/self/fd",
+            &mut panic_hooks,
+        ));
+    }));
+    drop(panicking.unlock());
+    drop(panicking);
+    assert!(unwind.is_err());
+    assert_eq!(fs::read(&target).unwrap(), OLD_BYTES);
+    assert_eq!(fs::read(&staged).unwrap(), b"verified-panic");
     assert_no_commit_temp_entries(&parent_dir);
 }
 
@@ -637,8 +516,9 @@ fn pre_unlink_staged_boundary_attacks_never_publish_unverified_bytes() {
     assert_eq!(fs::symlink_metadata(&target).unwrap().nlink(), 1);
     fs::remove_file(&staged).unwrap();
 
-    // 3. Replace `target` with evil bytes right before unlinking `staged_name` -> final target
-    //    inode verification catches replacement and fails closed (never returns Ok).
+    // 3. With an initially absent target, replace the newly published target with evil bytes right
+    //    before unlinking `staged_name`; final inode verification catches the replacement.
+    fs::remove_file(&target).unwrap();
     let verified_target_swap =
         stage_verified_file(&parent_handle, staged_name, b"verified-three", 0o600);
     let mut swapped_target = false;
@@ -749,7 +629,8 @@ fn inode_bound_commit_handles_empty_files_and_preserves_private_and_executable_m
     assert!(!staged.exists());
     assert_no_commit_temp_entries(&parent_dir);
 
-    // Replace existing target with private executable (0o700).
+    // A second absent-target publication preserves private executable mode (0o700).
+    fs::remove_file(&target).unwrap();
     let exec_file = stage_verified_file(&parent_handle, staged_name, b"#!/bin/sh\n", 0o700);
     let exec_request = CommitRequest {
         parent_dir: &parent_handle,

@@ -123,7 +123,8 @@ async fn hard_linked_staging_file_is_refused_and_cannot_corrupt_aliased_target()
 
 #[cfg(unix)]
 #[tokio::test]
-async fn skip_if_verified_rejects_insecure_permissions_and_replaces_wrong_file_mode() {
+async fn skip_if_verified_rejects_insecure_permissions_and_reports_unsupported_atomic_replacement()
+{
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     use oms_platform_user::downloads::DownloadFileMode;
@@ -164,12 +165,12 @@ async fn skip_if_verified_rejects_insecure_permissions_and_replaces_wrong_file_m
     assert!(matches!(err, DownloadError::InsecurePermissions { .. }));
     fs::remove_file(&extra_link).unwrap();
 
-    // 3. Private 0o600 file when PrivateExecutable (0o700) is requested must NOT be reused;
-    //    downloader must re-stage and atomically commit with mode 0o700.
+    // 3. A mode mismatch requires replacement. Unix cannot perform descriptor-bound atomic
+    //    overwrite, so the typed error is explicit and the old file remains byte-identical.
     let exec_spec = loose_spec
         .clone()
         .with_file_mode(DownloadFileMode::PrivateExecutable);
-    let transport = QueueTransport::new(vec![Box::new(move |_| {
+    let exec_transport = QueueTransport::new(vec![Box::new(move |_| {
         Ok(DownloadStreamResponse {
             status: DownloadStreamStatus::FullContent,
             total_bytes: Some(payload.len() as u64),
@@ -179,18 +180,44 @@ async fn skip_if_verified_rejects_insecure_permissions_and_replaces_wrong_file_m
             stream: VecStream::from_slices(&[payload]),
         })
     })]);
-    let outcome = VerifiedDownloader::new(transport)
+    let err = VerifiedDownloader::new(exec_transport)
+        .download(&exec_spec)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DownloadError::AtomicCommitUnsupported { ref path, .. } if path == &dest_path
+    ));
+    assert_eq!(fs::read(&dest_path).unwrap(), payload);
+    assert_eq!(
+        fs::symlink_metadata(&dest_path).unwrap().mode() & 0o777,
+        0o600
+    );
+
+    // 4. Descriptor-bound publication to an absent path succeeds and preserves executable mode.
+    fs::remove_file(&dest_path).unwrap();
+    fs::remove_file(exec_spec.part_path().unwrap()).unwrap();
+    let fresh_exec_transport = QueueTransport::new(vec![Box::new(move |_| {
+        Ok(DownloadStreamResponse {
+            status: DownloadStreamStatus::FullContent,
+            total_bytes: Some(payload.len() as u64),
+            content_length: Some(payload.len() as u64),
+            etag: None,
+            last_modified: None,
+            stream: VecStream::from_slices(&[payload]),
+        })
+    })]);
+    let outcome = VerifiedDownloader::new(fresh_exec_transport)
         .download(&exec_spec)
         .await
         .unwrap();
     assert_eq!(outcome.resolution, DownloadResolution::Fresh);
-    assert_eq!(outcome.attempts, 1);
     assert_eq!(
         fs::symlink_metadata(&dest_path).unwrap().mode() & 0o777,
         0o700
     );
 
-    // 4. Now that mode matches 0o700, PrivateExecutable skip_if_verified reuses cleanly.
+    // 5. Matching executable mode is reused without publication.
     let reused = VerifiedDownloader::new(QueueTransport::new(vec![]))
         .download(&exec_spec)
         .await
@@ -198,7 +225,8 @@ async fn skip_if_verified_rejects_insecure_permissions_and_replaces_wrong_file_m
     assert_eq!(reused.resolution, DownloadResolution::ReusedExisting);
     assert_eq!(reused.attempts, 0);
 
-    // 5. Private 0o700 file when Private (0o600) is requested must NOT be reused.
+    // 6. Downgrading the existing mode also reports the typed replacement limitation and leaves
+    //    the complete executable target intact.
     let private_transport = QueueTransport::new(vec![Box::new(move |_| {
         Ok(DownloadStreamResponse {
             status: DownloadStreamStatus::FullContent,
@@ -209,14 +237,18 @@ async fn skip_if_verified_rejects_insecure_permissions_and_replaces_wrong_file_m
             stream: VecStream::from_slices(&[payload]),
         })
     })]);
-    let downgraded = VerifiedDownloader::new(private_transport)
+    let err = VerifiedDownloader::new(private_transport)
         .download(&loose_spec)
         .await
-        .unwrap();
-    assert_eq!(downgraded.resolution, DownloadResolution::Fresh);
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DownloadError::AtomicCommitUnsupported { ref path, .. } if path == &dest_path
+    ));
+    assert_eq!(fs::read(&dest_path).unwrap(), payload);
     assert_eq!(
         fs::symlink_metadata(&dest_path).unwrap().mode() & 0o777,
-        0o600
+        0o700
     );
 }
 
@@ -495,13 +527,20 @@ async fn concurrent_downloads_for_same_target_never_corrupt_committed_destinatio
                 successes += 1;
             }
             Err(DownloadError::ConcurrentTransferInProgress { .. }) => {}
+            Err(DownloadError::AtomicCommitUnsupported { path, .. }) => {
+                assert_eq!(path, dest_dir.join("raced.bin"));
+            }
             Err(other) => panic!("unexpected concurrent download error: {other:?}"),
         }
     }
 
     assert!(successes >= 1);
     assert_eq!(fs::read(dest_dir.join("raced.bin")).unwrap(), payload);
-    assert!(!spec.part_path().unwrap().exists());
+    let part_path = spec.part_path().unwrap();
+    if part_path.exists() {
+        assert_eq!(fs::read(&part_path).unwrap(), payload);
+        fs::remove_file(part_path).unwrap();
+    }
 }
 
 enum FailOnceChunk {
@@ -1054,19 +1093,13 @@ async fn concurrent_parent_writer_replacing_part_during_commit_never_publishes_u
                 assert_eq!(outcome.sha256, expected);
                 assert_eq!(fs::read(&existing_dest).unwrap().as_slice(), VERIFIED_NEW);
             }
-            Err(_) => match fs::read(&existing_dest) {
-                Ok(committed) => {
-                    assert_ne!(
-                        committed.as_slice(),
-                        EVIL_BYTES,
-                        "concurrent `.part` swap must never publish unverified bytes"
-                    );
-                    assert_eq!(committed.as_slice(), TRUSTED_OLD);
-                }
-                Err(read_err) => {
-                    assert_eq!(read_err.kind(), std::io::ErrorKind::NotFound);
-                }
-            },
+            Err(_) => {
+                assert_eq!(
+                    fs::read(&existing_dest).unwrap().as_slice(),
+                    TRUSTED_OLD,
+                    "failed replacement must leave the old target continuously readable"
+                );
+            }
         }
     }
 
@@ -1097,7 +1130,7 @@ async fn concurrent_parent_writer_enumerating_directory_and_racing_target_never_
  {
     use std::{
         fs::OpenOptions,
-        io::{ErrorKind, Write as _},
+        io::Write as _,
         os::unix::fs::PermissionsExt as _,
         sync::{
             Condvar,
@@ -1207,8 +1240,9 @@ async fn concurrent_parent_writer_enumerating_directory_and_racing_target_never_
                     }
                 }
 
-                // On overwrite rounds, also attempt an exclusive create at `target_name` to race
-                // any gap between `unlinkat(target_name)` and direct `linkat`/`fclonefileat`.
+                // On overwrite rounds, also attempt an exclusive create at `target_name`. An
+                // unlink-before-publish implementation exposes a gap that this writer can win;
+                // descriptor-bound fail-closed replacement must leave no such opening.
                 if current_mode == AttackerMode::AttackOverwrite
                     && let Ok(mut planted) = OpenOptions::new()
                         .write(true)
@@ -1296,31 +1330,31 @@ async fn concurrent_parent_writer_enumerating_directory_and_racing_target_never_
             }
         }
 
-        let attacker_won_target_gap = target_gap_wins.load(Ordering::Relaxed) > gap_wins_before;
-        match result {
-            Ok(outcome) => {
-                assert!(
-                    !attacker_won_target_gap,
-                    "commit must fail closed if a concurrent writer created target in the gap"
-                );
-                assert_eq!(outcome.sha256, expected);
-                assert_eq!(fs::read(&target_path).unwrap().as_slice(), VERIFIED_NEW);
-            }
-            Err(_) => {
-                if !attacker_won_target_gap {
-                    match fs::read(&target_path) {
-                        Ok(bytes) => {
-                            assert_ne!(
-                                bytes.as_slice(),
-                                EVIL_BYTES,
-                                "commit must never publish attacker bytes from replaced staging entries"
-                            );
-                            assert!(overwrite_round);
-                            assert_eq!(bytes.as_slice(), TRUSTED_OLD);
-                        }
-                        Err(read_err) => {
-                            assert_eq!(read_err.kind(), ErrorKind::NotFound);
-                        }
+        assert_eq!(
+            target_gap_wins.load(Ordering::Relaxed),
+            gap_wins_before,
+            "commit must never expose a create-new window at an existing target"
+        );
+        if overwrite_round {
+            assert!(result.is_err());
+            assert_eq!(
+                fs::read(&target_path).unwrap().as_slice(),
+                TRUSTED_OLD,
+                "failed overwrite must preserve the complete old target"
+            );
+        } else {
+            match result {
+                Ok(outcome) => {
+                    assert_eq!(outcome.sha256, expected);
+                    assert_eq!(fs::read(&target_path).unwrap().as_slice(), VERIFIED_NEW);
+                }
+                Err(_) => {
+                    if let Ok(bytes) = fs::read(&target_path) {
+                        assert_ne!(
+                            bytes.as_slice(),
+                            EVIL_BYTES,
+                            "commit must never publish attacker bytes from replaced staging entries"
+                        );
                     }
                 }
             }
@@ -1334,6 +1368,11 @@ async fn concurrent_parent_writer_enumerating_directory_and_racing_target_never_
         cv.notify_all();
     }
     attacker.join().unwrap();
+    assert_eq!(
+        target_gap_wins.load(Ordering::Relaxed),
+        0,
+        "existing-target publication must not expose a NotFound window"
+    );
 
     assert_eq!(
         observed_commit_temps.load(Ordering::Relaxed),

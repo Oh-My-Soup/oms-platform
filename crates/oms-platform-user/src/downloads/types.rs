@@ -642,6 +642,16 @@ pub enum DownloadError {
         /// Description of the calculation that overflowed.
         context: &'static str,
     },
+    /// The platform cannot atomically publish the verified open handle without a mutable source
+    /// name or an unlink-before-publish visibility gap.
+    #[error("atomic commit is unsupported for `{path}`: {source}")]
+    AtomicCommitUnsupported {
+        /// Destination that could not be published safely.
+        path: PathBuf,
+        /// Platform error describing the unavailable exact publication primitive.
+        #[source]
+        source: io::Error,
+    },
     /// Underlying filesystem I/O failure.
     #[error("download I/O error ({context}): {source}")]
     Io {

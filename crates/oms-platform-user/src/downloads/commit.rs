@@ -338,6 +338,11 @@ pub(super) fn commit_verified_staging(
             DownloadError::SymlinkRefused {
                 path: targets.part_path.clone(),
             }
+        } else if error.kind() == ErrorKind::Unsupported {
+            DownloadError::AtomicCommitUnsupported {
+                path: targets.destination_path.clone(),
+                source: error,
+            }
         } else {
             map_platform_error(
                 &targets.destination_path,

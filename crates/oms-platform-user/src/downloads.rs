@@ -6,6 +6,11 @@
 //! [`Sha256Digest`] in constant time, and only then atomically commits the verified file into its
 //! destination path.
 //!
+//! On Unix, publishing to an absent destination is descriptor-bound and atomic. Linux and macOS do
+//! not provide an unprivileged descriptor-bound atomic-overwrite syscall, so an existing
+//! destination is preserved and reported as [`DownloadError::AtomicCommitUnsupported`] rather than
+//! being unlinked first or replaced through an attacker-mutable temporary source name.
+//!
 //! Security invariants enforced by this module:
 //! - Pure safe Rust (`#![forbid(unsafe_code)]`).
 //! - Refuses absolute relative targets, `..` traversal, `.` components, NUL/control characters,
@@ -77,6 +82,8 @@ impl<T: DownloadTransportPort> VerifiedDownloader<T> {
 
     /// Downloads, verifies, and atomically commits the file described by `spec`.
     ///
+    /// On Unix, returns [`DownloadError::AtomicCommitUnsupported`] without changing an existing
+    /// destination when the platform cannot atomically replace it from the verified open handle.
     /// Must run inside a Tokio runtime with timers enabled.
     pub async fn download(&self, spec: &DownloadSpec) -> Result<DownloadOutcome, DownloadError> {
         self.download_with_progress(spec, |_| {}).await
@@ -85,6 +92,8 @@ impl<T: DownloadTransportPort> VerifiedDownloader<T> {
     /// Downloads, verifies, and atomically commits the file described by `spec`, invoking
     /// `on_progress` as chunks are staged.
     ///
+    /// On Unix, returns [`DownloadError::AtomicCommitUnsupported`] without changing an existing
+    /// destination when the platform cannot atomically replace it from the verified open handle.
     /// Must run inside a Tokio runtime with timers enabled.
     pub async fn download_with_progress<F>(
         &self,

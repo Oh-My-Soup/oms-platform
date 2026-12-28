@@ -37,13 +37,12 @@ use crate::atomic_file::symlink_refused;
 /// - On Linux, directly hard-links `/proc/self/fd/<fd>` to `target_name` via `linkat(2)`.
 /// - On macOS, directly creates a copy-on-write clone from `file` at `target_name` via
 ///   `fclonefileat(2)`.
-/// - When `target_name` already exists (`EEXIST`), re-verifies `file`, `staged_name`, and that
-///   `target_name` is a regular non-symlink file, unlinks `target_name`, and immediately invokes
-///   the direct inode-bound `linkat(2)` / `fclonefileat(2)` into `target_name`, failing closed
-///   (`AlreadyExists`) if a concurrent writer recreates `target_name` in between.
-/// - Whenever an inode-bound publication primitive is unavailable on the host filesystem or OS,
-///   fails closed with [`ErrorKind::Unsupported`] rather than falling back to name-based
-///   `renameat(2)`.
+/// - Neither platform exposes an unprivileged syscall that both names an open descriptor as its
+///   source and atomically replaces an existing directory entry. An existing `target_name` is
+///   therefore re-verified and rejected with [`ErrorKind::Unsupported`], leaving it intact.
+/// - Whenever an exact inode-bound publication primitive is unavailable on the host filesystem or
+///   OS, fails closed with [`ErrorKind::Unsupported`] rather than falling back to name-based
+///   `renameat(2)` or unlinking the existing target.
 pub(crate) fn commit_verified_file_in_dir(
     parent_dir: &File,
     file: File,
@@ -95,7 +94,7 @@ struct CommitContext<'a> {
 pub(super) trait CommitBoundaryHooks {
     fn before_publish(&mut self) {}
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn after_unlink_target(&mut self) {}
+    fn before_replace_target(&mut self) {}
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn before_unlink_staged(&mut self) {}
 }
@@ -272,9 +271,12 @@ fn verify_target_entry_inode(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn prepare_target_replacement(ctx: &CommitContext<'_>) -> io::Result<()> {
-    // Re-verify the staging handle and `.part` binding before unlinking an existing target so any
-    // pre-publish tampering fails closed while preserving the previous target file.
+fn refuse_target_replacement(ctx: &CommitContext<'_>) -> io::Result<()> {
+    // Re-verify every security boundary after the create-only publication primitive reports that
+    // the target exists. Linux and macOS have no unprivileged syscall that can atomically replace
+    // that entry while taking the verified open descriptor as its source. Unlinking first would
+    // violate old-or-new visibility; materializing a named source for rename would make that
+    // source attacker-replaceable. Fail closed without mutating either entry.
     let pre_replace_stat = fstat_fd(ctx.file)?;
     verify_opened_file_stat(&pre_replace_stat, ctx.user)?;
     verify_private_regular_handle(&pre_replace_stat, ctx.file_stat, ctx.user)?;
@@ -285,11 +287,10 @@ fn prepare_target_replacement(ctx: &CommitContext<'_>) -> io::Result<()> {
         ctx.staged_path,
     )?;
     verify_target_slot_at(ctx.parent_dir, ctx.target_name, ctx.target_path)?;
-    match unlinkat_cstr(ctx.parent_dir, ctx.target_name) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "atomic replacement from a verified open descriptor is unavailable on this platform",
+    ))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -374,10 +375,8 @@ fn publish_bound_linux(
     match link_fd_to_target_linux(ctx.parent_dir, &proc_path, ctx.target_name) {
         Ok(()) => {}
         Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-            prepare_target_replacement(ctx)?;
-            hooks.after_unlink_target();
-            link_fd_to_target_linux(ctx.parent_dir, &proc_path, ctx.target_name)
-                .map_err(|err| map_linux_linkat_failure(err, proc_fd_dir))?;
+            hooks.before_replace_target();
+            refuse_target_replacement(ctx)?;
         }
         Err(error) => return Err(map_linux_linkat_failure(error, proc_fd_dir)),
     }
@@ -462,10 +461,8 @@ fn publish_bound_macos(
     match clone_fd_to_target_macos(ctx.file, ctx.parent_dir, ctx.target_name) {
         Ok(()) => {}
         Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-            prepare_target_replacement(ctx)?;
-            hooks.after_unlink_target();
-            clone_fd_to_target_macos(ctx.file, ctx.parent_dir, ctx.target_name)
-                .map_err(map_macos_clone_failure)?;
+            hooks.before_replace_target();
+            refuse_target_replacement(ctx)?;
         }
         Err(error) => return Err(map_macos_clone_failure(error)),
     }
