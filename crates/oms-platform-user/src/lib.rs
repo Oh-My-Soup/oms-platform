@@ -2,6 +2,8 @@
 //!
 //! - [`home_dir`], [`config_home`], [`data_home`] and [`user_name`] say who and where the user is.
 //! - [`private`] creates files and directories that only the user can access.
+//! - [`downloads`] stages resumable downloads, verifies SHA-256 digests in constant time, and
+//!   commits verified files atomically.
 //! - [`vault`] stores 256-bit master keys in OS keychains or hardened private files.
 //! - [`Termination`] waits for the event that ends the program.
 //! - [`canonicalize`], [`shell_path`], [`rename`] and [`sync_directory`] hide differences between
@@ -12,6 +14,7 @@
 
 mod atomic_file;
 mod directories;
+pub mod downloads;
 mod paths;
 pub mod private;
 mod termination;

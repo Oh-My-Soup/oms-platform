@@ -2,6 +2,8 @@
 
 #![expect(unsafe_code, reason = "wraps the Windows security API")]
 
+pub(crate) mod download_commit;
+
 use std::{
     ffi::{OsStr, OsString, c_void},
     fmt, io,
