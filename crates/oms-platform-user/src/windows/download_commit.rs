@@ -620,7 +620,12 @@ fn check_status(status: NTSTATUS) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write as _, process::Command};
+    use std::{
+        cell::Cell,
+        fs,
+        io::{self, Write as _},
+        process::Command,
+    };
 
     use tempfile::tempdir;
 
@@ -679,26 +684,44 @@ mod tests {
         let mut staged = pinned.create_staging(OsStr::new("tool.part")).unwrap();
         staged.write_all(b"verified").unwrap();
         let moved = root.join("nested-moved");
-        let mut hooks = Hook(Some(|| {
-            fs::rename(&nested, &moved).unwrap();
-            let made = Command::new("cmd")
-                .args(["/d", "/c", "mklink", "/j"])
-                .args([&nested, &outside])
-                .output()
-                .unwrap();
-            assert!(made.status.success(), "{made:?}");
+        let rename_blocked = Cell::new(false);
+        let mut hooks = Hook(Some(|| match fs::rename(&nested, &moved) {
+            Ok(()) => {
+                let made = Command::new("cmd")
+                    .args(["/d", "/c", "mklink", "/j"])
+                    .args([&nested, &outside])
+                    .output()
+                    .unwrap();
+                assert!(made.status.success(), "{made:?}");
+            }
+            Err(error) => {
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied,
+                    "stable parent handles may only block rename with access denied: {error:?}"
+                );
+                rename_blocked.set(true);
+            }
         }));
 
-        let error = publish_verified_with_hooks(
+        let result = publish_verified_with_hooks(
             &pinned,
             &staged,
             OsStr::new("tool.part"),
             OsStr::new("tool"),
             &mut hooks,
-        )
-        .unwrap_err();
-        assert!(is_path_race(&error), "{error:?}");
-        assert!(!outside.join("tool").exists());
-        assert!(!moved.join("tool").exists());
+        );
+
+        if rename_blocked.get() {
+            result.unwrap();
+            assert_eq!(fs::read(nested.join("tool")).unwrap(), b"verified");
+            assert!(!outside.join("tool").exists());
+            assert!(!moved.exists());
+        } else {
+            let error = result.unwrap_err();
+            assert!(is_path_race(&error), "{error:?}");
+            assert!(!outside.join("tool").exists());
+            assert!(!moved.join("tool").exists());
+        }
     }
 }
