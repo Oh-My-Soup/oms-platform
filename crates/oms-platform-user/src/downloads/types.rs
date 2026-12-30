@@ -642,6 +642,16 @@ pub enum DownloadError {
         /// Description of the calculation that overflowed.
         context: &'static str,
     },
+    /// A previously validated staging name or parent directory no longer identifies the pinned
+    /// object at the descriptor-bound publication boundary.
+    #[error("download path identity changed before commit at `{path}`: {source}")]
+    PathRace {
+        /// Destination whose stable publication context diverged from the live path.
+        path: PathBuf,
+        /// Platform detail describing the changed identity.
+        #[source]
+        source: io::Error,
+    },
     /// The platform cannot atomically publish the verified open handle without a mutable source
     /// name or an unlink-before-publish visibility gap.
     #[error("atomic commit is unsupported for `{path}`: {source}")]

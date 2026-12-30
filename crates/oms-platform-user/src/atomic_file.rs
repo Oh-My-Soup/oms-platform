@@ -32,6 +32,8 @@ pub(crate) struct CommitParentDir<'a> {
     pub(crate) path: &'a Path,
     #[cfg(unix)]
     pub(crate) handle: &'a File,
+    #[cfg(windows)]
+    pub(crate) handle: &'a crate::windows::download_commit::PinnedDownloadParent,
 }
 
 /// Defect detected while validating Windows directory components for reparse points.
@@ -177,10 +179,10 @@ fn publish_if_absent(
 ///   OS, commit fails closed with `ErrorKind::Unsupported`.
 /// - Finally syncs `parent`'s descriptor before releasing the lock and closing `file`.
 ///
-/// On Windows, every directory component of `parent`, as well as `staged_path` and `target`, is
-/// checked for symlinks and `FILE_ATTRIBUTE_REPARSE_POINT` (junctions / mount points) before and
-/// after `sync_all()`, and the lock is released and handle closed right before `rename()` because
-/// Windows forbids renaming an open file.
+/// On Windows, the verified staging handle remains locked and open with delete access throughout
+/// publication. `NtSetInformationFile` renames that exact handle relative to a pinned final-parent
+/// handle after re-validating the retained parent-handle chain and the staging name identity.
+/// Unsupported descriptor-relative rename states and detected path races fail closed.
 pub(crate) fn commit_staged_file(
     parent: CommitParentDir<'_>,
     file: File,
@@ -217,23 +219,28 @@ pub(crate) fn commit_staged_file(
             target,
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        #[cfg(windows)]
-        refuse_windows_reparse_ancestors(parent.path)?;
+        let result = crate::windows::download_commit::publish_verified(
+            parent.handle,
+            &file,
+            staged_name,
+            target_name,
+        );
+        drop(file.unlock());
+        drop(file);
+        result?;
+        sync_directory(parent.path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         refuse_link(parent.path)?;
         refuse_link(target)?;
         refuse_link(staged_path)?;
-
         file.sync_all()?;
-
-        // A link or junction can have appeared while the staged file was being flushed.
-        #[cfg(windows)]
-        refuse_windows_reparse_ancestors(parent.path)?;
         refuse_link(parent.path)?;
         refuse_link(target)?;
         refuse_link(staged_path)?;
-
         drop(file.unlock());
         drop(file);
         rename(staged_path, target)?;
@@ -295,18 +302,6 @@ pub(crate) fn check_dir_components_no_reparse(
         }
     }
     Ok(None)
-}
-
-#[cfg(windows)]
-fn refuse_windows_reparse_ancestors(dir: &Path) -> io::Result<()> {
-    match check_dir_components_no_reparse(dir)? {
-        None => Ok(()),
-        Some(DirComponentDefect::ReparsePoint(path)) => Err(symlink_refused(&path)),
-        Some(DirComponentDefect::NotADirectory(path)) => Err(io::Error::new(
-            ErrorKind::NotADirectory,
-            format!("`{}` is not a directory", path.display()),
-        )),
-    }
 }
 
 /// Fails if `path` is a symlink or, on Windows, a reparse point (including a directory junction).

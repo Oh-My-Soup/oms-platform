@@ -41,7 +41,7 @@ const META_SUFFIX: &str = ".part.meta";
 /// Maximum serialized length of a single validator header (`ETag` or `Last-Modified`).
 const MAX_VALIDATOR_HEADER_BYTES: usize = 512;
 
-/// Validated filesystem paths (and pinned Unix directory handles) for a single download target.
+/// Validated filesystem paths and stable directory handles for a single download target.
 pub(super) struct VerifiedTargets {
     #[cfg(unix)]
     pub(super) destination_dir: PathBuf,
@@ -50,7 +50,7 @@ pub(super) struct VerifiedTargets {
     pub(super) parent_dir: PathBuf,
     #[cfg(unix)]
     pub(super) file_name: OsString,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) part_name: OsString,
     #[cfg(unix)]
     pub(super) meta_name: OsString,
@@ -61,6 +61,8 @@ pub(super) struct VerifiedTargets {
     pub(super) root_dir_handle: File,
     #[cfg(unix)]
     pub(super) parent_dir_handle: File,
+    #[cfg(windows)]
+    pub(super) pinned_parent: crate::windows::download_commit::PinnedDownloadParent,
 }
 
 /// Open, exclusively locked private `.part` staging handle.
@@ -243,18 +245,39 @@ pub(super) fn prepare_verified_targets(
         }
 
         let destination_path = current_dir.join(file_name);
+        #[cfg(windows)]
+        let pinned_parent = crate::windows::download_commit::PinnedDownloadParent::open(
+            destination_dir,
+            parent_segments,
+        )
+        .map_err(|error| {
+            if error.kind() == ErrorKind::Unsupported {
+                DownloadError::AtomicCommitUnsupported {
+                    path: destination_path.clone(),
+                    source: error,
+                }
+            } else {
+                map_platform_error(&current_dir, "pin download parent directory chain", error)
+            }
+        })?;
+
         verify_destination_slot(&destination_path)?;
 
-        let part_path = current_dir.join(append_suffix(file_name, PART_SUFFIX));
+        let part_name = append_suffix(file_name, PART_SUFFIX);
+        let part_path = current_dir.join(&part_name);
         let meta_path = current_dir.join(append_suffix(file_name, META_SUFFIX));
         verify_staging_slot_not_symlink(&part_path)?;
         verify_staging_slot_not_symlink(&meta_path)?;
 
         Ok(VerifiedTargets {
             parent_dir: current_dir,
+            #[cfg(windows)]
+            part_name,
             destination_path,
             part_path,
             meta_path,
+            #[cfg(windows)]
+            pinned_parent,
         })
     }
 }

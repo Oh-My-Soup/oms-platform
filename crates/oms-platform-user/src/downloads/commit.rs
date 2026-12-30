@@ -9,12 +9,14 @@ use std::{
     path::Path,
 };
 
+#[cfg(not(any(unix, windows)))]
+use super::staging::open_regular_nofollow;
+#[cfg(not(unix))]
+use super::staging::verify_destination_slot;
 #[cfg(windows)]
 use super::staging::verify_no_reparse_ancestors;
 #[cfg(unix)]
 use super::staging::{expected_unix_mode, verify_regular_slot_at, verify_targets_unchanged_unix};
-#[cfg(not(unix))]
-use super::staging::{open_regular_nofollow, verify_destination_slot};
 use super::{
     DownloadError, DownloadFileMode,
     sidecar::remove_validator_meta,
@@ -149,11 +151,32 @@ fn open_or_create_staging_handle(targets: &VerifiedTargets) -> Result<Option<Fil
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        #[cfg(windows)]
-        verify_no_reparse_ancestors(&targets.parent_dir)?;
+        match targets.pinned_parent.create_staging(&targets.part_name) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                match targets.pinned_parent.open_staging(&targets.part_name) {
+                    Ok(file) => {
+                        private::check_private_handle(&file).map_err(|error| {
+                            map_platform_error(part_path, "verify staging file permissions", error)
+                        })?;
+                        Ok(Some(file))
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(map_platform_error(
+                        part_path,
+                        "open download file relative to pinned parent",
+                        error,
+                    )),
+                }
+            }
+            Err(error) => Err(map_platform_error(part_path, "create staging file", error)),
+        }
+    }
 
+    #[cfg(not(any(unix, windows)))]
+    {
         match private::create_new_read_write_file(part_path) {
             Ok(file) => Ok(Some(file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -242,7 +265,23 @@ fn confirm_locked_path_identity(
         Ok(PathIdentity::Matched)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match targets
+            .pinned_parent
+            .name_identifies_file(&targets.part_name, file)
+        {
+            Ok(true) => Ok(PathIdentity::Matched),
+            Ok(false) => Ok(PathIdentity::Stale),
+            Err(error) => Err(map_platform_error(
+                part_path,
+                "re-stat locked staging path relative to pinned parent",
+                error,
+            )),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         let path_meta = match fs::symlink_metadata(part_path) {
@@ -283,6 +322,15 @@ fn lock_staging_file(part_path: &Path, file: &File) -> Result<(), DownloadError>
     }
 }
 
+#[cfg(windows)]
+fn is_commit_path_race(error: &io::Error) -> bool {
+    crate::windows::download_commit::is_path_race(error)
+}
+
+#[cfg(not(windows))]
+const fn is_commit_path_race(_error: &io::Error) -> bool {
+    false
+}
 /// Applies final permissions on the verified staging handle, re-verifies directory integrity, and
 /// atomically commits `.part` into the destination path through the pinned parent directory.
 pub(super) fn commit_verified_staging(
@@ -318,6 +366,8 @@ pub(super) fn commit_verified_staging(
         path: &targets.parent_dir,
         #[cfg(unix)]
         handle: &targets.parent_dir_handle,
+        #[cfg(windows)]
+        handle: &targets.pinned_parent,
     };
     atomic_file::commit_staged_file(
         parent,
@@ -337,6 +387,11 @@ pub(super) fn commit_verified_staging(
         } else if atomic_file::is_path_link_or_reparse_point(&targets.part_path) {
             DownloadError::SymlinkRefused {
                 path: targets.part_path.clone(),
+            }
+        } else if is_commit_path_race(&error) {
+            DownloadError::PathRace {
+                path: targets.destination_path.clone(),
+                source: error,
             }
         } else if error.kind() == ErrorKind::Unsupported {
             DownloadError::AtomicCommitUnsupported {
@@ -392,7 +447,24 @@ pub(super) fn cleanup_staging_files(part_file: File, targets: &VerifiedTargets) 
         drop(remove_validator_meta(targets));
         drop(targets.parent_dir_handle.sync_all());
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if matches!(
+            confirm_locked_path_identity(targets, &part_file),
+            Ok(PathIdentity::Matched)
+        ) {
+            drop(
+                targets
+                    .pinned_parent
+                    .remove_staging_if_identical(&targets.part_name, &part_file),
+            );
+        }
+        drop(part_file.unlock());
+        drop(part_file);
+        drop(remove_validator_meta(targets));
+        drop(paths::sync_directory(&targets.parent_dir));
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         drop(part_file.unlock());
         drop(part_file);
